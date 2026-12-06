@@ -52,6 +52,14 @@ HARDWARE_PROFILES: dict[str, HardwareProfile] = {
         peak_tflops_bf16=197.0,
         num_chips=1,
     ),
+    "colab_v6e_1": HardwareProfile(
+        name="colab_v6e_1",
+        hourly_usd=0.41,
+        hbm_gib=32.0,
+        hbm_bw_gb_s=1640.0,
+        peak_tflops_bf16=918.0,
+        num_chips=1,
+    ),
     "gcp_v6e_1": HardwareProfile(
         name="gcp_v6e_1",
         hourly_usd=2.70,
@@ -84,7 +92,7 @@ def detect_hardware_profile(override_name: str | None = None) -> HardwareProfile
     n = len(devices)
     kind = (devices[0].device_kind or "").lower()
     if "v6" in kind or "trillium" in kind:
-        return HARDWARE_PROFILES["gcp_v6e_1"]
+        return HARDWARE_PROFILES["colab_v6e_1"]
     if "v5" in kind:
         return HARDWARE_PROFILES["colab_v5e_1"]
     if "v2" in kind or ("tpu" in kind and n == 8):

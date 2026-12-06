@@ -200,6 +200,68 @@ def _estimate_kv_read_per_step(
     return (coarse_kv / meta) + local_kv, float(batch_size)
 
 
+def _estimate_weight_read_per_token(
+    model_label: str,
+    cfg: PhotonConfig | VanillaConfig,
+    param_breakdown: dict,
+    batch_size: int,
+    elem_bytes: int,
+) -> float:
+    """Return amortized dense weight bytes read from HBM per generated token."""
+    if model_label == "vanilla":
+        total_params = sum(int(v) for v in param_breakdown.values())
+        return (total_params * elem_bytes) / float(batch_size)
+
+    assert isinstance(cfg, PhotonConfig)
+    L = cfg.num_levels
+    meta = cfg.total_compression
+    lm_params = (
+        int(param_breakdown["lm_head"])
+        if int(param_breakdown["lm_head"]) > 0
+        else int(param_breakdown["embed"])
+    )
+    lm_b = float(lm_params * elem_bytes)
+    dec_b = [float(int(x) * elem_bytes) for x in param_breakdown["decoders"]]
+    conv_b = [float(int(x) * elem_bytes) for x in param_breakdown["converters"]]
+    enc_b = [float(int(x) * elem_bytes) for x in param_breakdown["encoder_levels"]]
+
+    if model_label == "photon_recgen_parallel":
+        # One meta-chunk emits B * meta tokens:
+        # decoders[c] runs C_c steps (1 prefill + C_c - 1 decode),
+        # lm_head runs C_0 steps, encoder[L-1] runs once,
+        # converters[c] runs once at top level and twice (prefix_grid + next_prefix) below.
+        total_meta = enc_b[L - 1] + lm_b * cfg.chunk_sizes[0]
+        for c in range(L):
+            total_meta += dec_b[c] * cfg.chunk_sizes[c]
+            conv_calls = 1 if c == L - 1 else 2
+            total_meta += conv_b[c] * conv_calls
+        return total_meta / float(batch_size * meta)
+
+    # Token-sequential (photon_recgen_seq or photon_hiergen_tf)
+    per_tok_b1 = lm_b
+    for c in range(L):
+        dec_scale = math.prod(cfg.chunk_sizes[:c]) if c > 0 else 1
+        conv_scale = math.prod(cfg.chunk_sizes[: c + 1])
+        per_tok_b1 += dec_b[c] / dec_scale
+        per_tok_b1 += conv_b[c] / conv_scale
+    enc_levels = (
+        range(L)
+        if model_label in ("photon_hiergen", "photon_hiergen_tf")
+        else [L - 1]
+    )
+    for c in enc_levels:
+        enc_scale = math.prod(cfg.chunk_sizes[: c + 1])
+        per_tok_b1 += enc_b[c] / enc_scale
+    return per_tok_b1 / float(batch_size)
+
+
+def _median(values: list[float]) -> float:
+    s = sorted(values)
+    n = len(s)
+    mid = n // 2
+    return s[mid] if n % 2 == 1 else 0.5 * (s[mid - 1] + s[mid])
+
+
 def _block_gemm_flops_per_token(
     dim: int,
     block_type: str,
@@ -280,6 +342,7 @@ def _run_cell(
     model_label: str,
     params,
     cfg: PhotonConfig | VanillaConfig,
+    param_breakdown: dict,
     model_bytes: int,
     decode_active_model_bytes: int,
     batch_size: int,
@@ -314,6 +377,11 @@ def _run_cell(
             jax.block_until_ready((toks, final_cache))
             del last_logits, cache, toks, final_cache
 
+        if warmup > 0:
+            last_logits, cache = jit_prefill(params, ids)
+            jax.block_until_ready((last_logits, cache))
+            del last_logits, cache
+
         prefill_times = []
         for _ in range(iters):
             t0 = time.perf_counter()
@@ -321,7 +389,7 @@ def _run_cell(
             jax.block_until_ready((last_logits, cache))
             prefill_times.append(time.perf_counter() - t0)
             del last_logits, cache
-        prefill_s = sum(prefill_times) / len(prefill_times)
+        prefill_s = _median(prefill_times)
 
         decode_times = []
         mem = None
@@ -337,7 +405,7 @@ def _run_cell(
                 mem = memory_report(final_cache)
                 live_hbm = _live_hbm_bytes()
             del last_logits, cache, toks, final_cache
-        decode_s = sum(decode_times) / len(decode_times)
+        decode_s = _median(decode_times)
     else:
         assert isinstance(cfg, PhotonConfig)
         parallel = model_label == "photon_recgen_parallel"
@@ -372,6 +440,11 @@ def _run_cell(
             jax.block_until_ready((toks, final_cache))
             del cache, toks, final_cache
 
+        if warmup > 0:
+            cache = jit_prefill(params, ids)
+            jax.block_until_ready(cache)
+            del cache
+
         prefill_times = []
         for _ in range(iters):
             t0 = time.perf_counter()
@@ -379,7 +452,7 @@ def _run_cell(
             jax.block_until_ready(cache)
             prefill_times.append(time.perf_counter() - t0)
             del cache
-        prefill_s = sum(prefill_times) / len(prefill_times)
+        prefill_s = _median(prefill_times)
 
         decode_times = []
         mem = None
@@ -395,7 +468,7 @@ def _run_cell(
                 mem = memory_report(final_cache)
                 live_hbm = _live_hbm_bytes()
             del cache, toks, final_cache
-        decode_s = sum(decode_times) / len(decode_times)
+        decode_s = _median(decode_times)
 
     assert mem is not None
     prefill_tok_s = (batch_size * prompt_len) / prefill_s
@@ -407,6 +480,9 @@ def _run_cell(
     kv_read, toks_per_step = _estimate_kv_read_per_step(
         model_label, cfg, batch_size, avg_seq, elem_bytes
     )
+    weight_read_per_tok = _estimate_weight_read_per_token(
+        model_label, cfg, param_breakdown, batch_size, elem_bytes
+    )
     flops_per_tok = _estimate_decode_flops_per_token(model_label, cfg, avg_seq)
     eff = compute_efficiency_metrics(
         decode_tok_s=decode_tok_s,
@@ -417,6 +493,7 @@ def _run_cell(
         profile=profile,
         hourly_usd_override=hourly_usd_override,
         flops_per_token=flops_per_tok,
+        weight_bytes_per_token=weight_read_per_tok,
     )
     return {
         "status": "ok",
@@ -435,6 +512,7 @@ def _run_cell(
         "total_tok_s": total_tok_s,
         "model_bytes": model_bytes,
         "decode_active_model_bytes": decode_active_model_bytes,
+        "amortized_weight_bytes_per_token": weight_read_per_tok,
         "live_hbm_bytes": live_hbm,
         "peak_hbm_bytes": _peak_hbm_bytes(),
         **mem,
@@ -569,7 +647,7 @@ def main(argv: list[str] | None = None) -> dict:
         default="auto",
     )
     parser.add_argument("--iters", type=int, default=3)
-    parser.add_argument("--warmup", type=int, default=1)
+    parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--hardware-profile", type=str, default=None)
     parser.add_argument("--hourly-usd", type=float, default=None)
     parser.add_argument("--out", type=str, default=None)
@@ -619,7 +697,9 @@ def main(argv: list[str] | None = None) -> dict:
         else:
             params = init_photon_params(key, cfg, dtype=dtype)
         params = replicate_params(params, mesh)
-        pcount = count_params(params)["total"]
+        pinfo = count_params(params)
+        pcount = pinfo["total"]
+        param_breakdown = pinfo["breakdown"]
         model_param_counts[model_label] = pcount
         elem_bytes = int(jnp.dtype(dtype).itemsize)
         model_bytes = pcount * elem_bytes
@@ -662,6 +742,7 @@ def main(argv: list[str] | None = None) -> dict:
                         model_label=model_label,
                         params=params,
                         cfg=cfg,
+                        param_breakdown=param_breakdown,
                         model_bytes=model_bytes,
                         decode_active_model_bytes=decode_active_bytes,
                         batch_size=batch_size,

@@ -150,6 +150,7 @@ def compute_efficiency_metrics(
     profile: HardwareProfile,
     hourly_usd_override: float | None = None,
     flops_per_token: float = 0.0,
+    weight_bytes_per_token: float | None = None,
 ) -> dict[str, float]:
     """Compute throughput-per-dollar, TPM, analytical HBM BW, and MXU utilization."""
     hourly_usd = (
@@ -162,8 +163,15 @@ def compute_efficiency_metrics(
     state_gib = state_bytes_per_sample / GIB
     tpm_state = (decode_tok_s / 1e3) / state_gib if state_gib > 0 else 0.0
 
-    # Analytical HBM read traffic per step: weights + active KV read
-    hbm_bytes_per_token = (model_bytes + kv_bytes_read_per_step) / max(tokens_per_step, 1.0)
+    # Analytical HBM read traffic per token: amortized weights + active KV read
+    if weight_bytes_per_token is not None:
+        hbm_bytes_per_token = weight_bytes_per_token + (
+            kv_bytes_read_per_step / max(tokens_per_step, 1.0)
+        )
+    else:
+        hbm_bytes_per_token = (model_bytes + kv_bytes_read_per_step) / max(
+            tokens_per_step, 1.0
+        )
     achieved_hbm_gb_s = (decode_tok_s * hbm_bytes_per_token) / 1e9
     bw_utilization = (
         achieved_hbm_gb_s / profile.hbm_bw_gb_s if profile.hbm_bw_gb_s > 0 else 0.0

@@ -10,7 +10,7 @@ import jax.numpy as jnp
 
 RMS_NORM_EPS = 1e-6
 LAYER_NORM_EPS = 1e-5
-ATTN_BACKENDS = ("auto", "pallas", "chunked_xla", "xla")
+ATTN_BACKENDS = ("auto", "pallas", "cudnn", "chunked_xla", "xla")
 
 
 @jax.tree_util.register_dataclass
@@ -191,7 +191,19 @@ def _tpu_supports_pallas() -> bool:
         return False
 
 
-def _resolve_attn_backend(attn_backend: str, seq_len: int) -> str:
+def _gpu_supports_cudnn(dtype: jnp.dtype | None) -> bool:
+    try:
+        return (
+            jax.default_backend() == "gpu"
+            and dtype in (jnp.bfloat16, jnp.float16)
+        )
+    except Exception:
+        return False
+
+
+def _resolve_attn_backend(
+    attn_backend: str, seq_len: int, dtype: jnp.dtype | None = None
+) -> str:
     if attn_backend not in ATTN_BACKENDS:
         raise ValueError(
             f"unknown attn_backend {attn_backend!r}; choose from {ATTN_BACKENDS}"
@@ -199,12 +211,18 @@ def _resolve_attn_backend(attn_backend: str, seq_len: int) -> str:
     if attn_backend == "auto":
         if _tpu_supports_pallas() and seq_len >= 256:
             return "pallas"
+        if _gpu_supports_cudnn(dtype) and seq_len >= 256:
+            return "cudnn"
         if seq_len >= 1024:
             return "chunked_xla"
         return "xla"
     if attn_backend == "pallas":
         if _tpu_supports_pallas() and seq_len >= 256:
             return "pallas"
+        return "chunked_xla" if seq_len >= 1024 else "xla"
+    if attn_backend == "cudnn":
+        if _gpu_supports_cudnn(dtype):
+            return "cudnn"
         return "chunked_xla" if seq_len >= 1024 else "xla"
     return attn_backend
 
@@ -337,6 +355,35 @@ def _pallas_causal_attention(
     return out
 
 
+def _cudnn_causal_attention(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+) -> jax.Array:
+    """CUDA cuDNN FlashAttention wrapper for BNTD [B, H, S, D] causal prefill."""
+    hd = q.shape[-1]
+    pad_hd = (8 - (hd % 8)) % 8
+    qt = jnp.transpose(q, (0, 2, 1, 3))
+    kt = jnp.transpose(k, (0, 2, 1, 3))
+    vt = jnp.transpose(v, (0, 2, 1, 3))
+    if pad_hd:
+        pad_spec = ((0, 0), (0, 0), (0, 0), (0, pad_hd))
+        qt = jnp.pad(qt, pad_spec)
+        kt = jnp.pad(kt, pad_spec)
+        vt = jnp.pad(vt, pad_spec)
+    out = jax.nn.dot_product_attention(
+        qt,
+        kt,
+        vt,
+        scale=1.0 / math.sqrt(hd),
+        is_causal=True,
+        implementation="cudnn",
+    )
+    if pad_hd:
+        out = out[..., :hd]
+    return jnp.transpose(out, (0, 2, 1, 3))
+
+
 def causal_attention(
     params: AttentionParams,
     x: jax.Array,
@@ -364,9 +411,11 @@ def causal_attention(
         k = apply_rope(k, cos, sin)
 
     def _run_prefill_attn() -> jax.Array:
-        resolved = _resolve_attn_backend(attn_backend, S)
+        resolved = _resolve_attn_backend(attn_backend, S, x.dtype)
         if resolved == "pallas":
             return _pallas_causal_attention(q, k, v)
+        if resolved == "cudnn":
+            return _cudnn_causal_attention(q, k, v)
         if resolved == "chunked_xla":
             return _chunked_xla_causal_attention(q, k, v)
         return _xla_causal_attention(q, k, v, is_causal=True)

@@ -565,7 +565,7 @@ def main(argv: list[str] | None = None) -> dict:
     parser.add_argument("--dtype", choices=["bfloat16", "float32"], default="bfloat16")
     parser.add_argument(
         "--attn-backend",
-        choices=["auto", "pallas", "chunked_xla", "xla"],
+        choices=["auto", "pallas", "cudnn", "chunked_xla", "xla"],
         default="auto",
     )
     parser.add_argument("--iters", type=int, default=3)

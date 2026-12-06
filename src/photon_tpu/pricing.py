@@ -68,6 +68,30 @@ HARDWARE_PROFILES: dict[str, HardwareProfile] = {
         peak_tflops_bf16=918.0,
         num_chips=1,
     ),
+    "local_rtx_5090": HardwareProfile(
+        name="local_rtx_5090",
+        hourly_usd=0.60,
+        hbm_gib=32.0,
+        hbm_bw_gb_s=1792.0,
+        peak_tflops_bf16=209.5,
+        num_chips=1,
+    ),
+    "local_rtx_4090": HardwareProfile(
+        name="local_rtx_4090",
+        hourly_usd=0.40,
+        hbm_gib=24.0,
+        hbm_bw_gb_s=1008.0,
+        peak_tflops_bf16=165.2,
+        num_chips=1,
+    ),
+    "local_gpu": HardwareProfile(
+        name="local_gpu",
+        hourly_usd=0.50,
+        hbm_gib=24.0,
+        hbm_bw_gb_s=1000.0,
+        peak_tflops_bf16=165.0,
+        num_chips=1,
+    ),
     "local_cpu": HardwareProfile(
         name="local_cpu",
         hourly_usd=0.10,
@@ -99,6 +123,21 @@ def detect_hardware_profile(override_name: str | None = None) -> HardwareProfile
         return HARDWARE_PROFILES["colab_v2_8"]
     if "tpu" in kind:
         return HARDWARE_PROFILES["colab_v5e_1"]
+    if "5090" in kind:
+        return HARDWARE_PROFILES["local_rtx_5090"]
+    if "4090" in kind:
+        return HARDWARE_PROFILES["local_rtx_4090"]
+    if (
+        jax.default_backend() == "gpu"
+        or "rtx" in kind
+        or "geforce" in kind
+        or "nvidia" in kind
+        or "a100" in kind
+        or "h100" in kind
+        or "l4" in kind
+        or "t4" in kind
+    ):
+        return HARDWARE_PROFILES["local_gpu"]
     return HARDWARE_PROFILES["local_cpu"]
 
 

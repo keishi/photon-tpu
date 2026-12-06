@@ -114,6 +114,20 @@ def _cell_prompts(batch_size: int, prompt_len: int, vocab_size: int) -> jax.Arra
     )
 
 
+def _live_hbm_bytes() -> int | None:
+    vals = []
+    for d in jax.devices():
+        try:
+            stats = d.memory_stats()
+        except Exception:
+            stats = None
+        if isinstance(stats, dict) and "bytes_in_use" in stats:
+            vals.append(int(stats["bytes_in_use"]))
+    if not vals:
+        return None
+    return sum(vals)
+
+
 def _peak_hbm_bytes() -> int | None:
     peaks = []
     for d in jax.devices():
@@ -126,12 +140,6 @@ def _peak_hbm_bytes() -> int | None:
     if not peaks:
         return None
     return sum(peaks)
-
-
-def _clone_tree(tree):
-    cloned = jax.tree_util.tree_map(jnp.array, tree)
-    jax.block_until_ready(cloned)
-    return cloned
 
 
 def _estimate_kv_read_per_step(
@@ -302,8 +310,9 @@ def _run_cell(
         for _ in range(warmup):
             last_logits, cache = jit_prefill(params, ids)
             jax.block_until_ready((last_logits, cache))
-            toks, final_cache = jit_decode(params, last_logits, _clone_tree(cache))
+            toks, final_cache = jit_decode(params, last_logits, cache)
             jax.block_until_ready((toks, final_cache))
+            del last_logits, cache, toks, final_cache
 
         prefill_times = []
         for _ in range(iters):
@@ -311,15 +320,23 @@ def _run_cell(
             last_logits, cache = jit_prefill(params, ids)
             jax.block_until_ready((last_logits, cache))
             prefill_times.append(time.perf_counter() - t0)
+            del last_logits, cache
         prefill_s = sum(prefill_times) / len(prefill_times)
 
         decode_times = []
-        for _ in range(iters):
-            c_in = _clone_tree(cache)
+        mem = None
+        live_hbm = None
+        for it in range(iters):
+            last_logits, cache = jit_prefill(params, ids)
+            jax.block_until_ready((last_logits, cache))
             t0 = time.perf_counter()
-            toks, final_cache = jit_decode(params, last_logits, c_in)
+            toks, final_cache = jit_decode(params, last_logits, cache)
             jax.block_until_ready((toks, final_cache))
             decode_times.append(time.perf_counter() - t0)
+            if it == iters - 1:
+                mem = memory_report(final_cache)
+                live_hbm = _live_hbm_bytes()
+            del last_logits, cache, toks, final_cache
         decode_s = sum(decode_times) / len(decode_times)
     else:
         assert isinstance(cfg, PhotonConfig)
@@ -351,8 +368,9 @@ def _run_cell(
         for _ in range(warmup):
             cache = jit_prefill(params, ids)
             jax.block_until_ready(cache)
-            toks, final_cache = jit_decode(params, _clone_tree(cache))
+            toks, final_cache = jit_decode(params, cache)
             jax.block_until_ready((toks, final_cache))
+            del cache, toks, final_cache
 
         prefill_times = []
         for _ in range(iters):
@@ -360,18 +378,26 @@ def _run_cell(
             cache = jit_prefill(params, ids)
             jax.block_until_ready(cache)
             prefill_times.append(time.perf_counter() - t0)
+            del cache
         prefill_s = sum(prefill_times) / len(prefill_times)
 
         decode_times = []
-        for _ in range(iters):
-            c_in = _clone_tree(cache)
+        mem = None
+        live_hbm = None
+        for it in range(iters):
+            cache = jit_prefill(params, ids)
+            jax.block_until_ready(cache)
             t0 = time.perf_counter()
-            toks, final_cache = jit_decode(params, c_in)
+            toks, final_cache = jit_decode(params, cache)
             jax.block_until_ready((toks, final_cache))
             decode_times.append(time.perf_counter() - t0)
+            if it == iters - 1:
+                mem = memory_report(final_cache)
+                live_hbm = _live_hbm_bytes()
+            del cache, toks, final_cache
         decode_s = sum(decode_times) / len(decode_times)
 
-    mem = memory_report(final_cache)
+    assert mem is not None
     prefill_tok_s = (batch_size * prompt_len) / prefill_s
     decode_tok_s = (batch_size * new_tokens) / decode_s
     total_s = prefill_s + decode_s
@@ -409,6 +435,7 @@ def _run_cell(
         "total_tok_s": total_tok_s,
         "model_bytes": model_bytes,
         "decode_active_model_bytes": decode_active_model_bytes,
+        "live_hbm_bytes": live_hbm,
         "peak_hbm_bytes": _peak_hbm_bytes(),
         **mem,
         **eff,
@@ -454,8 +481,9 @@ def _format_markdown_table(rows: list[dict]) -> str:
         b = r["batch_size"]
         m = r["model"]
         if r.get("status") != "ok":
+            status_lbl = "OOM (skipped)" if r.get("status") == "oom_skipped" else "OOM"
             lines.append(
-                f"| {reg} | {span} | {b} | {m} | OOM | - | - | - | - | - | - | - | - |"
+                f"| {reg} | {span} | {b} | {m} | {status_lbl} | - | - | - | - | - | - | - | - |"
             )
             continue
         state_mib = r["state_bytes_per_sample"] / (1024**2)
@@ -545,6 +573,11 @@ def main(argv: list[str] | None = None) -> dict:
     parser.add_argument("--hardware-profile", type=str, default=None)
     parser.add_argument("--hourly-usd", type=float, default=None)
     parser.add_argument("--out", type=str, default=None)
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from an existing --out JSON file, skipping completed cells.",
+    )
     args = parser.parse_args(argv)
 
     dtype = jnp.bfloat16 if args.dtype == "bfloat16" else jnp.float32
@@ -552,10 +585,33 @@ def main(argv: list[str] | None = None) -> dict:
     mesh = make_data_parallel_mesh()
     profile = detect_hardware_profile(args.hardware_profile)
 
-    rows = []
-    model_param_counts = {}
+    rows: list[dict] = []
+    model_param_counts: dict[str, int] = {}
+    if args.resume and args.out is not None and Path(args.out).exists():
+        prev = json.loads(Path(args.out).read_text())
+        rows = list(prev.get("results", []))
+        model_param_counts = dict(prev.get("param_counts", {}))
+    seen_keys = {(r["model"], r["regime"], r["batch_size"]) for r in rows}
+    sorted_batches = sorted(args.batch_sizes)
+
+    def _checkpoint_out() -> None:
+        if args.out is not None:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            _annotate_vs_vanilla(rows)
+            out_path.write_text(
+                json.dumps(_build_payload(args, profile, model_param_counts, rows), indent=2)
+            )
 
     for model_label in args.models:
+        if all(
+            (model_label, reg, b) in seen_keys
+            for reg in args.regimes
+            for b in sorted_batches
+        ):
+            print(f"  [{args.scale}] {model_label} -> all cells cached, skipping", flush=True)
+            continue
+
         cfg = vanilla_cfg if model_label == "vanilla" else photon_cfg
         key = jax.random.PRNGKey(0)
         if model_label == "vanilla":
@@ -574,7 +630,33 @@ def main(argv: list[str] | None = None) -> dict:
 
         for regime in args.regimes:
             prompt_len, new_tokens = REGIMES[regime]
-            for batch_size in args.batch_sizes:
+            prior_oom = [
+                r["batch_size"]
+                for r in rows
+                if r["model"] == model_label
+                and r["regime"] == regime
+                and r.get("status") in ("oom", "oom_skipped")
+            ]
+            min_oom_b = min(prior_oom) if prior_oom else None
+
+            for idx, batch_size in enumerate(sorted_batches):
+                if (model_label, regime, batch_size) in seen_keys:
+                    continue
+                if min_oom_b is not None and batch_size >= min_oom_b:
+                    rows.append(
+                        {
+                            "status": "oom_skipped",
+                            "model": model_label,
+                            "regime": regime,
+                            "batch_size": batch_size,
+                            "prompt_len": prompt_len,
+                            "new_tokens": new_tokens,
+                        }
+                    )
+                    seen_keys.add((model_label, regime, batch_size))
+                    _checkpoint_out()
+                    continue
+
                 try:
                     res = _run_cell(
                         model_label=model_label,
@@ -611,9 +693,20 @@ def main(argv: list[str] | None = None) -> dict:
                         }
                     else:
                         raise
+                finally:
+                    jax.clear_caches()
+                    gc.collect()
+
                 res["regime"] = regime
                 rows.append(res)
+                seen_keys.add((model_label, regime, batch_size))
+
                 if res.get("status") == "ok":
+                    live_str = (
+                        f", live_hbm={res['live_hbm_bytes'] / (1024**3):.2f} GiB"
+                        if res.get("live_hbm_bytes") is not None
+                        else ""
+                    )
                     peak_str = (
                         f", peak_hbm={res['peak_hbm_bytes'] / (1024**3):.2f} GiB"
                         if res.get("peak_hbm_bytes") is not None
@@ -623,27 +716,36 @@ def main(argv: list[str] | None = None) -> dict:
                         f"  [{args.scale}] {model_label} | {regime} ({prompt_len}+{new_tokens}) "
                         f"| B={batch_size} -> TTFT={res['ttft_ms']:.1f}ms, "
                         f"dec={res['decode_tok_s']:.1f} tok/s, "
-                        f"MXU={res['mxu_utilization']*100:.2f}%{peak_str}",
+                        f"MXU={res['mxu_utilization']*100:.2f}%{live_str}{peak_str}",
                         flush=True,
                     )
+                    _checkpoint_out()
                 else:
                     print(
                         f"  [{args.scale}] {model_label} | {regime} ({prompt_len}+{new_tokens}) "
-                        f"| B={batch_size} -> OOM",
+                        f"| B={batch_size} -> OOM (skipping larger batches)",
                         flush=True,
                     )
+                    for rem_b in sorted_batches[idx + 1 :]:
+                        if (model_label, regime, rem_b) not in seen_keys:
+                            rows.append(
+                                {
+                                    "status": "oom_skipped",
+                                    "model": model_label,
+                                    "regime": regime,
+                                    "batch_size": rem_b,
+                                    "prompt_len": prompt_len,
+                                    "new_tokens": new_tokens,
+                                }
+                            )
+                            seen_keys.add((model_label, regime, rem_b))
+                    _checkpoint_out()
+                    break
 
         del params
         jax.clear_caches()
         gc.collect()
-
-        if args.out is not None:
-            out_path = Path(args.out)
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            _annotate_vs_vanilla(rows)
-            out_path.write_text(
-                json.dumps(_build_payload(args, profile, model_param_counts, rows), indent=2)
-            )
+        _checkpoint_out()
 
     _annotate_vs_vanilla(rows)
     payload = _build_payload(args, profile, model_param_counts, rows)
@@ -651,6 +753,10 @@ def main(argv: list[str] | None = None) -> dict:
     print(
         f"\nScale: {args.scale} | Profile: {profile.name} | "
         f"Attn: {args.attn_backend} | Devices: {len(jax.devices())}x {jax.devices()[0].device_kind}"
+    )
+    print(
+        "Note: photon_hiergen_tf uses training-consistent hiergen_teacher_forced "
+        "(distinct from paper Def. B.2 hiergen_paper) and is reported separately from autonomous RecGen."
     )
     print(_format_markdown_table(rows))
 

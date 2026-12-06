@@ -60,9 +60,16 @@ def test_benchmark_cli_smoke(tmp_path: Path):
         assert p_par["tpm_state"] > 0
         assert p_par["achieved_tflops"] > 0
         assert p_par["mxu_utilization"] >= 0
+        assert "live_hbm_bytes" in p_par
         assert p_par["decode_active_model_bytes"] < p_par["model_bytes"]
         assert p_par["growing_bytes"] < v["growing_bytes"]
         assert p_par["kv_reduction_pct"] > 0
+
+    # Verify --resume skips completed cells without duplicating rows
+    proc_resume = subprocess.run(cmd + ["--resume"], capture_output=True, text=True, check=True)
+    assert "all cells cached, skipping" in proc_resume.stdout
+    data_resumed = json.loads(out_json.read_text())
+    assert len(data_resumed["results"]) == 8
 
     plot_cmd = [
         sys.executable,

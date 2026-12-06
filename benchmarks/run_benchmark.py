@@ -486,7 +486,33 @@ def _format_markdown_table(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def main() -> None:
+def _build_payload(
+    args: argparse.Namespace,
+    profile,
+    model_param_counts: dict[str, int],
+    rows: list[dict],
+) -> dict:
+    return {
+        "scale": args.scale,
+        "dtype": args.dtype,
+        "attn_backend": args.attn_backend,
+        "devices": [str(d) for d in jax.devices()],
+        "hardware_profile": {
+            "name": profile.name,
+            "hourly_usd": (
+                args.hourly_usd if args.hourly_usd is not None else profile.hourly_usd
+            ),
+            "hbm_gib": profile.hbm_gib,
+            "hbm_bw_gb_s": profile.hbm_bw_gb_s,
+            "peak_tflops_bf16": profile.peak_tflops_bf16,
+            "num_chips": profile.num_chips,
+        },
+        "param_counts": model_param_counts,
+        "results": rows,
+    }
+
+
+def main(argv: list[str] | None = None) -> dict:
     parser = argparse.ArgumentParser(
         description="PHOTON vs Vanilla TPU inference benchmark"
     )
@@ -519,7 +545,7 @@ def main() -> None:
     parser.add_argument("--hardware-profile", type=str, default=None)
     parser.add_argument("--hourly-usd", type=float, default=None)
     parser.add_argument("--out", type=str, default=None)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     dtype = jnp.bfloat16 if args.dtype == "bfloat16" else jnp.float32
     photon_cfg, vanilla_cfg = build_scale_configs(args.scale)
@@ -587,31 +613,40 @@ def main() -> None:
                         raise
                 res["regime"] = regime
                 rows.append(res)
+                if res.get("status") == "ok":
+                    peak_str = (
+                        f", peak_hbm={res['peak_hbm_bytes'] / (1024**3):.2f} GiB"
+                        if res.get("peak_hbm_bytes") is not None
+                        else ""
+                    )
+                    print(
+                        f"  [{args.scale}] {model_label} | {regime} ({prompt_len}+{new_tokens}) "
+                        f"| B={batch_size} -> TTFT={res['ttft_ms']:.1f}ms, "
+                        f"dec={res['decode_tok_s']:.1f} tok/s, "
+                        f"MXU={res['mxu_utilization']*100:.2f}%{peak_str}",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"  [{args.scale}] {model_label} | {regime} ({prompt_len}+{new_tokens}) "
+                        f"| B={batch_size} -> OOM",
+                        flush=True,
+                    )
 
         del params
         jax.clear_caches()
         gc.collect()
 
-    _annotate_vs_vanilla(rows)
+        if args.out is not None:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            _annotate_vs_vanilla(rows)
+            out_path.write_text(
+                json.dumps(_build_payload(args, profile, model_param_counts, rows), indent=2)
+            )
 
-    payload = {
-        "scale": args.scale,
-        "dtype": args.dtype,
-        "attn_backend": args.attn_backend,
-        "devices": [str(d) for d in jax.devices()],
-        "hardware_profile": {
-            "name": profile.name,
-            "hourly_usd": (
-                args.hourly_usd if args.hourly_usd is not None else profile.hourly_usd
-            ),
-            "hbm_gib": profile.hbm_gib,
-            "hbm_bw_gb_s": profile.hbm_bw_gb_s,
-            "peak_tflops_bf16": profile.peak_tflops_bf16,
-            "num_chips": profile.num_chips,
-        },
-        "param_counts": model_param_counts,
-        "results": rows,
-    }
+    _annotate_vs_vanilla(rows)
+    payload = _build_payload(args, profile, model_param_counts, rows)
 
     print(
         f"\nScale: {args.scale} | Profile: {profile.name} | "
@@ -624,6 +659,8 @@ def main() -> None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(payload, indent=2))
         print(f"\nSaved benchmark results to {out_path}")
+
+    return payload
 
 
 if __name__ == "__main__":

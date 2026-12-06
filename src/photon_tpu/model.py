@@ -1,0 +1,925 @@
+"""PHOTON hierarchical autoregressive model in pure JAX."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import jax
+import jax.numpy as jnp
+
+from .config import PhotonConfig
+from .nn import (
+    BlockParams,
+    LinearParams,
+    NormParams,
+    apply_norm,
+    causal_block,
+    init_block,
+    init_linear,
+    init_norm,
+    linear,
+)
+
+
+@jax.tree_util.register_dataclass
+@dataclass
+class EmbeddingParams:
+    tok: jax.Array
+    pos: jax.Array | None = None
+    norm: NormParams | None = None
+
+
+@jax.tree_util.register_dataclass
+@dataclass
+class ChunkerParams:
+    pre_norm: NormParams | None = None
+    proj: LinearParams | None = None
+    norm: NormParams | None = None
+    query: jax.Array | None = None
+    k_proj: LinearParams | None = None
+    v_proj: LinearParams | None = None
+
+
+@jax.tree_util.register_dataclass
+@dataclass
+class EncoderLevelParams:
+    chunker: ChunkerParams
+    blocks: tuple[BlockParams, ...]
+    final_norm: NormParams
+    pos: jax.Array | None = None
+
+
+@jax.tree_util.register_dataclass
+@dataclass
+class ConverterParams:
+    start_latent: jax.Array
+    expand: LinearParams
+
+
+@jax.tree_util.register_dataclass
+@dataclass
+class DecoderParams:
+    blocks: tuple[BlockParams, ...]
+    final_norm: NormParams
+    pos: jax.Array | None = None
+
+
+@jax.tree_util.register_dataclass
+@dataclass
+class PhotonParams:
+    embed: EmbeddingParams
+    encoder_levels: tuple[EncoderLevelParams, ...]
+    converters: tuple[ConverterParams, ...]
+    decoders: tuple[DecoderParams, ...]
+    embedder: jax.Array | None = None
+    lm_head: jax.Array | None = None
+
+
+@jax.tree_util.register_dataclass
+@dataclass
+class PhotonOutput:
+    logits: jax.Array
+    last_hidden_state: jax.Array
+    next_state: jax.Array
+    recursive_loss: jax.Array
+    rec_losses: tuple[jax.Array, ...]
+    encoder_streams: tuple[jax.Array, ...]
+    reconstructions: tuple[jax.Array, ...]
+
+
+def init_photon_params(
+    key: jax.Array, config: PhotonConfig, dtype: jnp.dtype = jnp.bfloat16
+) -> PhotonParams:
+    std = config.initializer_range
+    L = config.num_levels
+
+    def _next_key() -> jax.Array:
+        nonlocal key
+        key, sub = jax.random.split(key)
+        return sub
+
+    tok = (
+        jax.random.normal(
+            _next_key(),
+            (config.vocab_size, config.encoder_hidden_sizes[0]),
+            dtype=jnp.float32,
+        )
+        * std
+    ).astype(dtype)
+    if config.block_type == "llama":
+        embed = EmbeddingParams(tok=tok, pos=None, norm=None)
+    else:
+        pos = (
+            jax.random.normal(
+                _next_key(),
+                (config.max_position_embeddings, config.encoder_hidden_sizes[0]),
+                dtype=jnp.float32,
+            )
+            * std
+        ).astype(dtype)
+        embed = EmbeddingParams(
+            tok=tok,
+            pos=pos,
+            norm=init_norm(
+                config.encoder_hidden_sizes[0], config.block_type, dtype=dtype
+            ),
+        )
+
+    encoder_levels = []
+    for l in range(L):
+        in_dim = config.encoder_hidden_sizes[l]
+        out_dim = config.encoder_hidden_sizes[l + 1]
+        c = config.chunk_sizes[l]
+        ctype = config.chunker_types[l]
+        if ctype == "pure_concat":
+            chunker = ChunkerParams()
+        elif ctype == "paper_concat":
+            chunker = ChunkerParams(
+                pre_norm=init_norm(c * in_dim, config.block_type, dtype=dtype),
+                proj=init_linear(
+                    _next_key(), c * in_dim, out_dim, bias=True, std=std, dtype=dtype
+                ),
+            )
+        elif ctype == "concat":
+            chunker = ChunkerParams(
+                proj=init_linear(
+                    _next_key(), c * in_dim, out_dim, bias=True, std=std, dtype=dtype
+                ),
+                norm=init_norm(out_dim, config.block_type, dtype=dtype),
+            )
+        elif ctype == "attn_pool":
+            query = (
+                jax.random.normal(_next_key(), (1, 1, in_dim), dtype=jnp.float32) * std
+            ).astype(dtype)
+            chunker = ChunkerParams(
+                query=query,
+                k_proj=init_linear(
+                    _next_key(), in_dim, in_dim, bias=False, std=std, dtype=dtype
+                ),
+                v_proj=init_linear(
+                    _next_key(), in_dim, in_dim, bias=False, std=std, dtype=dtype
+                ),
+                proj=init_linear(
+                    _next_key(), in_dim, out_dim, bias=True, std=std, dtype=dtype
+                ),
+                norm=init_norm(out_dim, config.block_type, dtype=dtype),
+            )
+        else:
+            chunker = ChunkerParams(
+                proj=init_linear(
+                    _next_key(), in_dim, out_dim, bias=True, std=std, dtype=dtype
+                ),
+                norm=init_norm(out_dim, config.block_type, dtype=dtype),
+            )
+
+        pos_l = None
+        if config.block_type != "llama":
+            pos_l = (
+                jax.random.normal(
+                    _next_key(),
+                    (config.max_stream_length(l + 1), out_dim),
+                    dtype=jnp.float32,
+                )
+                * std
+            ).astype(dtype)
+
+        blk_keys = jax.random.split(_next_key(), config.encoder_layers[l])
+        blocks = tuple(
+            init_block(
+                bk,
+                out_dim,
+                config.num_heads,
+                config.mlp_ratio,
+                config.block_type,
+                config.intermediate_size,
+                std=std,
+                dtype=dtype,
+            )
+            for bk in blk_keys
+        )
+        encoder_levels.append(
+            EncoderLevelParams(
+                chunker=chunker,
+                blocks=blocks,
+                final_norm=init_norm(out_dim, config.block_type, dtype=dtype),
+                pos=pos_l,
+            )
+        )
+
+    converters = []
+    decoders = []
+    for l in range(L):
+        parent_dim = config.decoder_hidden_sizes[l + 1]
+        child_dim = config.decoder_hidden_sizes[l]
+        prefix_len = config.converter_prefix_lengths[l]
+        start_latent = (
+            jax.random.normal(_next_key(), (1, 1, parent_dim), dtype=jnp.float32) * std
+        ).astype(dtype)
+        converters.append(
+            ConverterParams(
+                start_latent=start_latent,
+                expand=init_linear(
+                    _next_key(),
+                    parent_dim,
+                    prefix_len * child_dim,
+                    bias=True,
+                    std=std,
+                    dtype=dtype,
+                ),
+            )
+        )
+
+        num_slots = prefix_len + config.chunk_sizes[l] - 1
+        dec_pos = None
+        if config.block_type != "llama":
+            dec_pos = (
+                jax.random.normal(
+                    _next_key(), (1, num_slots, child_dim), dtype=jnp.float32
+                )
+                * std
+            ).astype(dtype)
+        dec_keys = jax.random.split(_next_key(), config.decoder_layers[l])
+        dec_blocks = tuple(
+            init_block(
+                dk,
+                child_dim,
+                config.num_heads,
+                config.mlp_ratio,
+                config.block_type,
+                config.intermediate_size,
+                std=std,
+                dtype=dtype,
+            )
+            for dk in dec_keys
+        )
+        decoders.append(
+            DecoderParams(
+                blocks=dec_blocks,
+                final_norm=init_norm(child_dim, config.block_type, dtype=dtype),
+                pos=dec_pos,
+            )
+        )
+
+    embedder = None
+    if config.needs_decoder_embedder:
+        embedder = (
+            jax.random.normal(
+                _next_key(),
+                (config.vocab_size, config.decoder_hidden_sizes[0]),
+                dtype=jnp.float32,
+            )
+            * std
+        ).astype(dtype)
+
+    lm_head = None
+    if not config.tie_word_embeddings:
+        lm_head = (
+            jax.random.normal(
+                _next_key(),
+                (config.decoder_hidden_sizes[0], config.vocab_size),
+                dtype=jnp.float32,
+            )
+            * std
+        ).astype(dtype)
+
+    return PhotonParams(
+        embed=embed,
+        encoder_levels=tuple(encoder_levels),
+        converters=tuple(converters),
+        decoders=tuple(decoders),
+        embedder=embedder,
+        lm_head=lm_head,
+    )
+
+
+def embed_tokens(
+    params: PhotonParams, input_ids: jax.Array, offset: int | jax.Array = 0
+) -> jax.Array:
+    x = params.embed.tok[input_ids]
+    return embed_from_embeds(params, x, offset=offset)
+
+
+def embed_from_embeds(
+    params: PhotonParams, inputs_embeds: jax.Array, offset: int | jax.Array = 0
+) -> jax.Array:
+    x = inputs_embeds
+    if params.embed.pos is not None:
+        S = x.shape[1]
+        pos_emb = jax.lax.dynamic_slice(
+            params.embed.pos, (offset, 0), (S, params.embed.pos.shape[1])
+        )
+        x = x + pos_emb[None, :, :]
+    if params.embed.norm is not None:
+        x = apply_norm(params.embed.norm, x)
+    return x
+
+
+def dec_token_states(
+    params: PhotonParams, input_ids: jax.Array, token_states: jax.Array
+) -> jax.Array:
+    if params.embedder is None:
+        return token_states
+    return params.embedder[input_ids]
+
+
+def apply_lm_head(params: PhotonParams, states: jax.Array) -> jax.Array:
+    if params.lm_head is not None:
+        return jnp.matmul(states, params.lm_head)
+    return jnp.matmul(states, params.embed.tok.T)
+
+
+def apply_chunker(
+    params: ChunkerParams,
+    x: jax.Array,
+    chunk_size: int,
+    chunker_type: str,
+    num_heads: int,
+) -> jax.Array:
+    B, T, D = x.shape
+    nc = T // chunk_size
+    if chunker_type == "pure_concat":
+        return x.reshape(B, nc, chunk_size * D)
+    if chunker_type == "paper_concat":
+        flat = x.reshape(B, nc, chunk_size * D)
+        return linear(params.proj, apply_norm(params.pre_norm, flat))
+    if chunker_type == "concat":
+        pooled = x.reshape(B, nc, chunk_size * D)
+        return apply_norm(params.norm, linear(params.proj, pooled))
+
+    chunks = x.reshape(B * nc, chunk_size, D)
+    if chunker_type == "mean":
+        pooled = jnp.mean(chunks, axis=1)
+    elif chunker_type == "last_token":
+        pooled = chunks[:, -1, :]
+    elif chunker_type == "attn_pool":
+        hd = D // num_heads
+        q = jnp.broadcast_to(params.query, (B * nc, 1, D)).reshape(
+            B * nc, 1, num_heads, hd
+        )
+        k = linear(params.k_proj, chunks).reshape(B * nc, chunk_size, num_heads, hd)
+        v = linear(params.v_proj, chunks).reshape(B * nc, chunk_size, num_heads, hd)
+        scores = jnp.einsum(
+            "bqhd,bkhd->bhqk", q.astype(jnp.float32), k.astype(jnp.float32)
+        ) * (1.0 / math.sqrt(hd))
+        w = jax.nn.softmax(scores, axis=-1).astype(x.dtype)
+        pooled = jnp.einsum("bhqk,bkhd->bqhd", w, v).reshape(B * nc, D)
+    else:
+        raise ValueError(f"unknown chunker_type: {chunker_type}")
+
+    pooled = pooled.reshape(B, nc, D)
+    return apply_norm(params.norm, linear(params.proj, pooled))
+
+
+def encoder_level_forward(
+    params: EncoderLevelParams,
+    config: PhotonConfig,
+    level_idx: int,
+    x: jax.Array,
+    *,
+    kv_cache: tuple[tuple[jax.Array, jax.Array], ...] | None = None,
+    cache_pos: int | jax.Array = 0,
+    prefill: bool = False,
+    attn_backend: str = "auto",
+) -> jax.Array | tuple[jax.Array, tuple[tuple[jax.Array, jax.Array], ...]]:
+    c = config.chunk_sizes[level_idx]
+    out_dim = config.encoder_hidden_sizes[level_idx + 1]
+    T = x.shape[1]
+    M = T // c
+    if M == 0:
+        empty = jnp.zeros((x.shape[0], 0, out_dim), dtype=x.dtype)
+        if kv_cache is not None:
+            return empty, kv_cache
+        return empty
+
+    h = apply_chunker(
+        params.chunker,
+        x[:, : M * c, :],
+        c,
+        config.chunker_types[level_idx],
+        config.num_heads,
+    )
+    if params.pos is not None:
+        pos_offset = 0 if (kv_cache is None or prefill) else cache_pos
+        pos_emb = jax.lax.dynamic_slice(params.pos, (pos_offset, 0), (M, out_dim))
+        h = h + pos_emb[None, :, :]
+
+    rope_theta = config.rope_theta if config.block_type == "llama" else None
+    if kv_cache is None:
+        for blk in params.blocks:
+            h = causal_block(
+                blk,
+                h,
+                config.num_heads,
+                rope_theta,
+                attn_backend=attn_backend,
+            )
+        return apply_norm(params.final_norm, h)
+
+    new_kvs = []
+    for i, blk in enumerate(params.blocks):
+        h, new_kv = causal_block(
+            blk,
+            h,
+            config.num_heads,
+            rope_theta,
+            kv_cache=kv_cache[i],
+            cache_pos=cache_pos,
+            prefill=prefill,
+            attn_backend=attn_backend,
+        )
+        new_kvs.append(new_kv)
+    return apply_norm(params.final_norm, h), tuple(new_kvs)
+
+
+def converter_forward(
+    params: ConverterParams,
+    parent: jax.Array,
+    prefix_length: int,
+    child_dim: int,
+    num_chunks: int | None = None,
+) -> jax.Array:
+    B, P, _ = parent.shape
+    G = P if num_chunks is None else num_chunks
+    start = jnp.broadcast_to(
+        params.start_latent, (B, 1, params.start_latent.shape[-1])
+    )
+    shifted = jnp.concatenate([start, parent], axis=1)[:, :G, :]
+    prefix = linear(params.expand, shifted)
+    return prefix.reshape(B, G, prefix_length, child_dim)
+
+
+def converter_next_prefix(
+    params: ConverterParams,
+    parent: jax.Array,
+    prefix_length: int,
+    child_dim: int,
+) -> jax.Array:
+    B = parent.shape[0]
+    prefix = linear(params.expand, parent[:, -1:, :])
+    return prefix.reshape(B, 1, prefix_length, child_dim)
+
+
+def _decoder_run(
+    params: DecoderParams,
+    seq: jax.Array,
+    num_heads: int,
+    rope_theta: float | None,
+    attn_backend: str = "auto",
+) -> jax.Array:
+    if params.pos is not None:
+        seq = seq + params.pos[:, : seq.shape[1], :]
+    h = seq
+    for blk in params.blocks:
+        h = causal_block(blk, h, num_heads, rope_theta, attn_backend=attn_backend)
+    return apply_norm(params.final_norm, h)
+
+
+def local_decoder_forward(
+    params: DecoderParams,
+    children: jax.Array,
+    prefix: jax.Array,
+    chunk_size: int,
+    prefix_length: int,
+    num_heads: int,
+    rope_theta: float | None,
+    attn_backend: str = "auto",
+) -> jax.Array:
+    B, T, D = children.shape
+    if T == 0:
+        return children
+    G = prefix.shape[1]
+    pad = G * chunk_size - T
+    if pad:
+        children = jnp.pad(children, ((0, 0), (0, pad), (0, 0)))
+    chunks = children.reshape(B, G, chunk_size, D)
+    seq = jnp.concatenate([prefix, chunks[:, :, : chunk_size - 1, :]], axis=2)
+    num_slots = prefix_length + chunk_size - 1
+    h = _decoder_run(
+        params,
+        seq.reshape(B * G, num_slots, D),
+        num_heads,
+        rope_theta,
+        attn_backend=attn_backend,
+    )
+    recon = h[:, prefix_length - 1 : prefix_length - 1 + chunk_size, :].reshape(
+        B, G * chunk_size, D
+    )
+    return recon[:, :T, :]
+
+
+def local_decoder_predict_next(
+    params: DecoderParams,
+    prefix: jax.Array,
+    tail: jax.Array,
+    prefix_length: int,
+    num_heads: int,
+    rope_theta: float | None,
+    attn_backend: str = "auto",
+) -> jax.Array:
+    B, _, D = tail.shape
+    seq = jnp.concatenate([prefix.reshape(B, prefix_length, D), tail], axis=1)
+    h = _decoder_run(params, seq, num_heads, rope_theta, attn_backend=attn_backend)
+    return h[:, -1:, :]
+
+
+def local_decoder_step(
+    params: DecoderParams,
+    x: jax.Array,
+    kv_cache: tuple[tuple[jax.Array, jax.Array], ...],
+    cache_pos: int | jax.Array,
+    num_heads: int,
+    rope_theta: float | None,
+    prefill: bool = False,
+) -> tuple[jax.Array, tuple[tuple[jax.Array, jax.Array], ...]]:
+    S = x.shape[1]
+    h = x
+    if params.pos is not None:
+        pos_slice = jax.lax.dynamic_slice(
+            params.pos, (0, cache_pos, 0), (1, S, params.pos.shape[2])
+        )
+        h = h + pos_slice
+    new_kvs = []
+    for i, blk in enumerate(params.blocks):
+        h, new_kv = causal_block(
+            blk,
+            h,
+            num_heads,
+            rope_theta,
+            kv_cache=kv_cache[i],
+            cache_pos=cache_pos,
+            prefill=prefill,
+            attn_backend="xla",
+        )
+        new_kvs.append(new_kv)
+    return apply_norm(params.final_norm, h[:, -1:, :]), tuple(new_kvs)
+
+
+def cosine_distance(x_hat: jax.Array, x: jax.Array) -> jax.Array:
+    xh_f32 = x_hat.astype(jnp.float32)
+    x_f32 = x.astype(jnp.float32)
+    num = jnp.sum(xh_f32 * x_f32, axis=-1)
+    denom = jnp.maximum(
+        jnp.linalg.norm(xh_f32, axis=-1) * jnp.linalg.norm(x_f32, axis=-1),
+        1e-8,
+    )
+    return 1.0 - num / denom
+
+
+def _photon_forward_core(
+    params: PhotonParams,
+    config: PhotonConfig,
+    input_ids: jax.Array | None,
+    enc_kv_caches: tuple[tuple[tuple[jax.Array, jax.Array], ...] | None, ...] | None = None,
+    attn_backend: str = "auto",
+    inputs_embeds: jax.Array | None = None,
+):
+    if (input_ids is None) == (inputs_embeds is None):
+        raise ValueError("specify exactly one of input_ids or inputs_embeds")
+    if inputs_embeds is not None and config.needs_decoder_embedder:
+        raise ValueError(
+            "inputs_embeds-only forward is unavailable for asymmetric PHOTON configs"
+        )
+    L = config.num_levels
+    rope_theta = config.rope_theta if config.block_type == "llama" else None
+    x0 = (
+        embed_tokens(params, input_ids)
+        if inputs_embeds is None
+        else embed_from_embeds(params, inputs_embeds)
+    )
+
+    streams = [x0]
+    h = x0
+    out_enc_kvs = []
+    for l in range(L):
+        kv_l = None if enc_kv_caches is None else enc_kv_caches[l]
+        if kv_l is None:
+            h = encoder_level_forward(
+                params.encoder_levels[l],
+                config,
+                l,
+                h,
+                attn_backend=attn_backend,
+            )
+            out_enc_kvs.append(None)
+        else:
+            h, new_kv_l = encoder_level_forward(
+                params.encoder_levels[l],
+                config,
+                l,
+                h,
+                kv_cache=kv_l,
+                cache_pos=0,
+                prefill=True,
+                attn_backend=attn_backend,
+            )
+            out_enc_kvs.append(new_kv_l)
+        streams.append(h)
+
+    dec_teacher0 = dec_token_states(params, input_ids, x0)
+    recons = [None] * L
+    parent = streams[L]
+    token_parent = parent
+    prefix0 = None
+    prefixes_last = [None] * L
+
+    for l in reversed(range(L)):
+        if l == 0:
+            token_parent = parent
+        teacher = streams[l] if l > 0 else dec_teacher0
+        c = config.chunk_sizes[l]
+        num_chunks = (teacher.shape[1] + c - 1) // c
+        prefix = converter_forward(
+            params.converters[l],
+            parent,
+            config.converter_prefix_lengths[l],
+            config.decoder_hidden_sizes[l],
+            num_chunks=num_chunks,
+        )
+        recons[l] = local_decoder_forward(
+            params.decoders[l],
+            teacher,
+            prefix,
+            c,
+            config.converter_prefix_lengths[l],
+            config.num_heads,
+            rope_theta,
+            attn_backend=attn_backend,
+        )
+        g_l = teacher.shape[1] // c
+        if g_l == 0:
+            prefixes_last[l] = converter_forward(
+                params.converters[l],
+                parent[:, :0, :],
+                config.converter_prefix_lengths[l],
+                config.decoder_hidden_sizes[l],
+                num_chunks=1,
+            )
+        else:
+            prefixes_last[l] = converter_next_prefix(
+                params.converters[l],
+                parent,
+                config.converter_prefix_lengths[l],
+                config.decoder_hidden_sizes[l],
+            )
+        parent = recons[l]
+        if l == 0:
+            prefix0 = prefix
+
+    T = x0.shape[1]
+    c0 = config.chunk_sizes[0]
+    k = T % c0
+    if k > 0:
+        next_state = local_decoder_predict_next(
+            params.decoders[0],
+            prefix0[:, -1:, :, :],
+            dec_teacher0[:, T - k :, :],
+            config.converter_prefix_lengths[0],
+            config.num_heads,
+            rope_theta,
+            attn_backend=attn_backend,
+        )
+    else:
+        next_state = local_decoder_predict_next(
+            params.decoders[0],
+            converter_next_prefix(
+                params.converters[0],
+                token_parent,
+                config.converter_prefix_lengths[0],
+                config.decoder_hidden_sizes[0],
+            ),
+            dec_teacher0[:, T:, :],
+            config.converter_prefix_lengths[0],
+            config.num_heads,
+            rope_theta,
+            attn_backend=attn_backend,
+        )
+
+    rec_losses = []
+    for l in range(L):
+        x = streams[l] if l > 0 else dec_teacher0
+        xh = recons[l]
+        if x.shape[1] == 0:
+            rec_losses.append(jnp.zeros((), dtype=jnp.float32))
+        else:
+            rec_losses.append(jnp.mean(cosine_distance(xh, x)))
+
+    hf_states = jnp.concatenate([recons[0][:, 1:, :], next_state], axis=1)
+    logits = apply_lm_head(params, hf_states)
+
+    out = PhotonOutput(
+        logits=logits,
+        last_hidden_state=recons[0],
+        next_state=next_state,
+        recursive_loss=jnp.sum(jnp.stack(rec_losses)),
+        rec_losses=tuple(rec_losses),
+        encoder_streams=tuple(streams),
+        reconstructions=tuple(recons),
+    )
+    return out, dec_teacher0, tuple(prefixes_last), tuple(out_enc_kvs)
+
+
+def photon_prefill_core(
+    params: PhotonParams,
+    config: PhotonConfig,
+    input_ids: jax.Array,
+    enc_kv_caches: tuple[tuple[tuple[jax.Array, jax.Array], ...] | None, ...],
+    attn_backend: str = "auto",
+):
+    """O(1)-decoder lazy prefill: encodes prompt, decodes only 1-2 boundary chunks.
+
+    Skips running ``D^(0)`` over the prompt, skips ``rec_losses``, and avoids
+    materializing ``[B, T, vocab]`` prompt logits while producing bit-equivalent
+    ``prefixes_last``, ``enc_kv``, trailing ``pending`` tails, and ``dec_teacher0_tail``.
+    """
+    L = config.num_levels
+    B, T = input_ids.shape
+    rope_theta = config.rope_theta if config.block_type == "llama" else None
+    x0 = embed_tokens(params, input_ids)
+
+    streams = [x0]
+    h = x0
+    out_enc_kvs = []
+    for l in range(L):
+        kv_l = enc_kv_caches[l]
+        if kv_l is None:
+            h = encoder_level_forward(
+                params.encoder_levels[l],
+                config,
+                l,
+                h,
+                attn_backend=attn_backend,
+            )
+            out_enc_kvs.append(None)
+        else:
+            h, new_kv_l = encoder_level_forward(
+                params.encoder_levels[l],
+                config,
+                l,
+                h,
+                kv_cache=kv_l,
+                cache_pos=0,
+                prefill=True,
+                attn_backend=attn_backend,
+            )
+            out_enc_kvs.append(new_kv_l)
+        streams.append(h)
+
+    N = [s.shape[1] for s in streams]
+
+    # Plan which recons[l] index ranges are needed for l = 1 .. L - 1
+    need_idx: dict[int, tuple[int, int] | None] = {}
+    if L >= 2:
+        need_idx[1] = (N[1] - 1, N[1] - 1) if N[1] > 0 else None
+        for l in range(1, L - 1):
+            candidates: list[int] = []
+            if N[l + 1] > 0:
+                candidates.append(N[l + 1] - 1)
+            rng_l = need_idx[l]
+            if rng_l is not None:
+                C_l = config.chunk_sizes[l]
+                g_lo, g_hi = rng_l[0] // C_l, rng_l[1] // C_l
+                if g_hi >= 1:
+                    candidates.append(max(0, g_lo - 1))
+                    candidates.append(g_hi - 1)
+            need_idx[l + 1] = (min(candidates), max(candidates)) if candidates else None
+
+    prefixes_last: list[jax.Array | None] = [None] * L
+    recons_slice: dict[int, jax.Array] = {}
+    recons_offset: dict[int, int] = {}
+
+    for l in reversed(range(1, L)):
+        R_l = config.converter_prefix_lengths[l]
+        D_l = config.decoder_hidden_sizes[l]
+        C_l = config.chunk_sizes[l]
+        if l + 1 == L:
+            parent_stream = streams[L]
+            parent_off = 0
+        elif (l + 1) in recons_slice:
+            parent_stream = recons_slice[l + 1]
+            parent_off = recons_offset[l + 1]
+        else:
+            parent_stream = jnp.zeros(
+                (B, 0, config.decoder_hidden_sizes[l + 1]), dtype=x0.dtype
+            )
+            parent_off = 0
+
+        if N[l + 1] == 0:
+            prefixes_last[l] = converter_forward(
+                params.converters[l], parent_stream[:, :0, :], R_l, D_l, num_chunks=1
+            )
+        else:
+            p_last_idx = (N[l + 1] - 1) - parent_off
+            prefixes_last[l] = converter_next_prefix(
+                params.converters[l],
+                parent_stream[:, p_last_idx : p_last_idx + 1, :],
+                R_l,
+                D_l,
+            )
+
+        rng_l = need_idx[l]
+        if rng_l is not None:
+            g_lo, g_hi = rng_l[0] // C_l, rng_l[1] // C_l
+            num_chunks_slice = g_hi - g_lo + 1
+            if g_lo == 0:
+                start_b = jnp.broadcast_to(
+                    params.converters[l].start_latent,
+                    (B, 1, params.converters[l].start_latent.shape[-1]),
+                )
+                if g_hi == 0:
+                    p_inputs = start_b
+                else:
+                    p_sub = parent_stream[:, 0 - parent_off : g_hi - parent_off, :]
+                    p_inputs = jnp.concatenate([start_b, p_sub], axis=1)
+            else:
+                p_inputs = parent_stream[
+                    :, (g_lo - 1) - parent_off : g_hi - parent_off, :
+                ]
+
+            prefix_slice = linear(params.converters[l].expand, p_inputs).reshape(
+                B, num_chunks_slice, R_l, D_l
+            )
+            t_start = g_lo * C_l
+            t_end = min(N[l], (g_hi + 1) * C_l)
+            teacher_slice = streams[l][:, t_start:t_end, :]
+            recons_slice[l] = local_decoder_forward(
+                params.decoders[l],
+                teacher_slice,
+                prefix_slice,
+                C_l,
+                R_l,
+                config.num_heads,
+                rope_theta,
+                attn_backend="xla",
+            )
+            recons_offset[l] = t_start
+
+    # Level 0 prefix_last[0]
+    R_0 = config.converter_prefix_lengths[0]
+    D_0 = config.decoder_hidden_sizes[0]
+    if N[1] == 0:
+        empty_p = (streams[1] if L == 1 else streams[1])[:, :0, :]
+        prefixes_last[0] = converter_forward(
+            params.converters[0], empty_p, R_0, D_0, num_chunks=1
+        )
+    elif L == 1:
+        prefixes_last[0] = converter_next_prefix(
+            params.converters[0], streams[1][:, N[1] - 1 : N[1], :], R_0, D_0
+        )
+    else:
+        idx1 = (N[1] - 1) - recons_offset[1]
+        prefixes_last[0] = converter_next_prefix(
+            params.converters[0], recons_slice[1][:, idx1 : idx1 + 1, :], R_0, D_0
+        )
+
+    # Trailing dec_teacher0 ONLY for the partial trailing level-0 chunk
+    C0 = config.chunk_sizes[0]
+    g0 = T // C0
+    rem0 = T - g0 * C0
+    dec_teacher0_tail = None
+    if config.needs_decoder_embedder and rem0 > 0:
+        dec_teacher0_tail = dec_token_states(
+            params, input_ids[:, g0 * C0 :], streams[0][:, g0 * C0 :, :]
+        )
+
+    return (
+        tuple(streams),
+        dec_teacher0_tail,
+        tuple(prefixes_last),
+        tuple(out_enc_kvs),
+    )
+
+
+def photon_forward(
+    params: PhotonParams,
+    config: PhotonConfig,
+    input_ids: jax.Array | None = None,
+    attn_backend: str = "auto",
+    *,
+    inputs_embeds: jax.Array | None = None,
+) -> PhotonOutput:
+    out, _, _, _ = _photon_forward_core(
+        params,
+        config,
+        input_ids,
+        enc_kv_caches=None,
+        attn_backend=attn_backend,
+        inputs_embeds=inputs_embeds,
+    )
+    return out
+
+
+def photon_forward_with_encoder_kv(
+    params: PhotonParams,
+    config: PhotonConfig,
+    input_ids: jax.Array,
+    enc_kv_caches: tuple[tuple[tuple[jax.Array, jax.Array], ...] | None, ...],
+    attn_backend: str = "auto",
+):
+    return _photon_forward_core(
+        params,
+        config,
+        input_ids,
+        enc_kv_caches=enc_kv_caches,
+        attn_backend=attn_backend,
+    )

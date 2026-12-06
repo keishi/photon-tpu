@@ -243,6 +243,28 @@ class PhotonConfig:
         base.update(overrides)
         return cls(**base)
 
+    @classmethod
+    def nano_30m(cls, **overrides) -> "PhotonConfig":
+        """NanoPHOTON M1 preset (~26M params with vocab_size=4096, L=2, C=(4,4))."""
+        base = dict(
+            vocab_size=4096,
+            num_levels=2,
+            chunk_sizes=(4, 4),
+            encoder_hidden_sizes=(96, 384, 384),
+            decoder_hidden_sizes=(384, 384, 384),
+            encoder_layers=(3, 3),
+            decoder_layers=(3, 3),
+            chunker_types=("pure_concat", "paper_concat"),
+            converter_prefix_lengths=(2, 2),
+            num_heads=6,
+            intermediate_size=1024,
+            recursive_loss_weight=0.0,
+            tie_word_embeddings=False,
+            max_position_embeddings=2048,
+        )
+        base.update(overrides)
+        return cls(**base)
+
 
 @dataclass(frozen=True)
 class VanillaConfig:
@@ -306,6 +328,21 @@ class VanillaConfig:
             num_layers=16,
             num_heads=12,
             intermediate_size=4096,
+            tie_word_embeddings=False,
+            max_position_embeddings=2048,
+        )
+        base.update(overrides)
+        return cls(**base)
+
+    @classmethod
+    def nano_30m(cls, **overrides) -> "VanillaConfig":
+        """Matched NanoVanilla M1 preset (~26.2M params, 13 layers, vocab_size=4096)."""
+        base = dict(
+            vocab_size=4096,
+            hidden_size=384,
+            num_layers=13,
+            num_heads=6,
+            intermediate_size=1024,
             tie_word_embeddings=False,
             max_position_embeddings=2048,
         )

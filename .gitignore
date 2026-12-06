@@ -8,3 +8,7 @@ build/
 *.png
 results/*.json
 !results/.gitkeep
+data/
+checkpoints/
+*.bin
+*.npz

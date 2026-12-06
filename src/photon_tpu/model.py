@@ -923,3 +923,285 @@ def photon_forward_with_encoder_kv(
         enc_kv_caches=enc_kv_caches,
         attn_backend=attn_backend,
     )
+
+
+def latent_reconstruction_loss(
+    recons: tuple[jax.Array, ...],
+    streams: tuple[jax.Array, ...],
+    *,
+    l2_weight: float = 1.0,
+    stop_grad_target: bool = True,
+) -> jax.Array:
+    """Cosine + L2 reconstruction loss over latent levels l = 1 .. L - 1."""
+    if len(recons) <= 1:
+        return jnp.zeros((), dtype=jnp.float32)
+
+    losses = []
+    for l in range(1, len(recons)):
+        x = streams[l]
+        xh = recons[l]
+        n = min(x.shape[1], xh.shape[1])
+        if n == 0:
+            losses.append(jnp.zeros((), dtype=jnp.float32))
+            continue
+        x_slice = x[:, :n, :]
+        xh_slice = xh[:, :n, :]
+        tgt = jax.lax.stop_gradient(x_slice) if stop_grad_target else x_slice
+        cos_loss = jnp.mean(cosine_distance(xh_slice, tgt))
+        mse_loss = jnp.mean(
+            (xh_slice.astype(jnp.float32) - tgt.astype(jnp.float32)) ** 2
+        )
+        losses.append(cos_loss + l2_weight * mse_loss)
+    return jnp.sum(jnp.stack(losses))
+
+
+def _free_run_latent_chunks_train(
+    params: PhotonParams,
+    config: PhotonConfig,
+    level_idx: int,
+    prefixes: jax.Array,
+    target_len: int,
+) -> jax.Array:
+    """Free-run latent decoder level `level_idx` chunks folded in B*G -> [B, target_len, D]."""
+    B, G, R, D = prefixes.shape
+    if target_len == 0 or G == 0:
+        return jnp.zeros((B, 0, D), dtype=prefixes.dtype)
+    C = config.chunk_sizes[level_idx]
+    rope_theta = config.rope_theta if config.block_type == "llama" else None
+    n_folded = B * G
+    num_slots = R + C - 1
+    hd = D // config.num_heads
+    kv_shape = (n_folded, config.num_heads, num_slots, hd)
+    kv = tuple(
+        (
+            jnp.zeros(kv_shape, dtype=prefixes.dtype),
+            jnp.zeros(kv_shape, dtype=prefixes.dtype),
+        )
+        for _ in range(config.decoder_layers[level_idx])
+    )
+    state, kv = local_decoder_step(
+        params.decoders[level_idx],
+        prefixes.reshape(n_folded, R, D),
+        kv,
+        0,
+        config.num_heads,
+        rope_theta,
+        prefill=True,
+    )
+    states = [state]
+    for j in range(1, C):
+        state, kv = local_decoder_step(
+            params.decoders[level_idx],
+            state,
+            kv,
+            R + j - 1,
+            config.num_heads,
+            rope_theta,
+            prefill=False,
+        )
+        states.append(state)
+    return jnp.concatenate(states, axis=1).reshape(B, G * C, D)[:, :target_len, :]
+
+
+def photon_forward_recgen_train(
+    params: PhotonParams,
+    config: PhotonConfig,
+    input_ids: jax.Array | None = None,
+    *,
+    inputs_embeds: jax.Array | None = None,
+    rng_key: jax.Array | None = None,
+    self_feed_prob: float = 0.5,
+    l2_weight: float = 1.0,
+    stop_grad_target: bool = True,
+    attn_backend: str = "auto",
+) -> tuple[PhotonOutput, jax.Array]:
+    """RecGen-consistent training forward pass (causally aligned latent rollouts).
+
+    Pass 1 free-runs upper decoders ``D^(L-1..1)`` from ``streams[L]``; Pass 2
+    feeds a causal mix of ``streams[L-1]`` and free-run ``recons_p1[L-1]``
+    (anchored on clean chunk 0) into top encoder ``F^(L)``, free-runs
+    ``D^(L-1..1)`` again, and conditions local token decoder ``D^(0)`` on
+    ``recons_p2[1]``.
+    """
+    if (input_ids is None) == (inputs_embeds is None):
+        raise ValueError("specify exactly one of input_ids or inputs_embeds")
+    if inputs_embeds is not None and config.needs_decoder_embedder:
+        raise ValueError(
+            "inputs_embeds-only forward is unavailable for asymmetric PHOTON configs"
+        )
+
+    L = config.num_levels
+    if L == 1:
+        out = photon_forward(
+            params,
+            config,
+            input_ids=input_ids,
+            attn_backend=attn_backend,
+            inputs_embeds=inputs_embeds,
+        )
+        return out, jnp.zeros((), dtype=jnp.float32)
+
+    rope_theta = config.rope_theta if config.block_type == "llama" else None
+    x0 = (
+        embed_tokens(params, input_ids)
+        if inputs_embeds is None
+        else embed_from_embeds(params, inputs_embeds)
+    )
+    B, T, _ = x0.shape
+
+    streams = [x0]
+    h = x0
+    for l in range(L):
+        h = encoder_level_forward(
+            params.encoder_levels[l],
+            config,
+            l,
+            h,
+            attn_backend=attn_backend,
+        )
+        streams.append(h)
+
+    def _free_run_upper(top_parent: jax.Array) -> list[jax.Array]:
+        recons_up: list[jax.Array] = [jnp.zeros((B, 0, 1), dtype=x0.dtype)] * L
+        parent = top_parent
+        for l in reversed(range(1, L)):
+            N_l = streams[l].shape[1]
+            c = config.chunk_sizes[l]
+            num_chunks = (N_l + c - 1) // c
+            if num_chunks == 0:
+                recons_up[l] = jnp.zeros_like(streams[l])
+            else:
+                prefix = converter_forward(
+                    params.converters[l],
+                    parent,
+                    config.converter_prefix_lengths[l],
+                    config.decoder_hidden_sizes[l],
+                    num_chunks=num_chunks,
+                )
+                recons_up[l] = _free_run_latent_chunks_train(
+                    params, config, l, prefix, N_l
+                )
+            parent = recons_up[l]
+        return recons_up
+
+    # Pass 1: free-run D^(L-1..1) from teacher top encoder stream
+    recons_p1 = _free_run_upper(streams[L])
+    rec_loss_p1 = latent_reconstruction_loss(
+        tuple(recons_p1),
+        tuple(streams),
+        l2_weight=l2_weight,
+        stop_grad_target=stop_grad_target,
+    )
+
+    # Pass 2: scheduled-sampling mix into F^(L), keeping meta-chunk 0 on clean streams[L-1]
+    s_top_in = streams[L - 1]
+    r_top_in = recons_p1[L - 1]
+    N_top = s_top_in.shape[1]
+    c_top = config.chunk_sizes[L - 1]
+    n_meta = N_top // c_top
+    if n_meta > 1 and self_feed_prob > 0.0:
+        if rng_key is not None:
+            tail_mask = jax.random.bernoulli(rng_key, self_feed_prob, (B, n_meta - 1))
+        elif self_feed_prob >= 0.5:
+            tail_mask = jnp.broadcast_to(
+                (jnp.arange(n_meta - 1) % 2 == 0)[None, :], (B, n_meta - 1)
+            )
+        else:
+            tail_mask = jnp.zeros((B, n_meta - 1), dtype=jnp.bool_)
+        meta_mask = jnp.concatenate(
+            [jnp.zeros((B, 1), dtype=jnp.bool_), tail_mask], axis=1
+        )
+        tok_mask = jnp.repeat(meta_mask, c_top, axis=1)
+        if tok_mask.shape[1] < N_top:
+            tok_mask = jnp.pad(tok_mask, ((0, 0), (0, N_top - tok_mask.shape[1])))
+        enc_in = jnp.where(tok_mask[:, :, None], r_top_in, s_top_in)
+    else:
+        enc_in = s_top_in
+
+    streams_rec_L = encoder_level_forward(
+        params.encoder_levels[L - 1],
+        config,
+        L - 1,
+        enc_in,
+        attn_backend=attn_backend,
+    )
+    recons_p2 = _free_run_upper(streams_rec_L)
+    rec_loss_p2 = latent_reconstruction_loss(
+        tuple(recons_p2),
+        tuple(streams),
+        l2_weight=l2_weight,
+        stop_grad_target=stop_grad_target,
+    )
+    latent_rec_loss = 0.5 * (rec_loss_p1 + rec_loss_p2)
+
+    # Level 0 local token decoder conditioned on RecGen rollout recons_p2[1]
+    dec_teacher0 = dec_token_states(params, input_ids, x0)
+    c0 = config.chunk_sizes[0]
+    token_parent = recons_p2[1]
+    prefix_0 = converter_forward(
+        params.converters[0],
+        token_parent,
+        config.converter_prefix_lengths[0],
+        config.decoder_hidden_sizes[0],
+        num_chunks=(T + c0 - 1) // c0,
+    )
+    recons_0 = local_decoder_forward(
+        params.decoders[0],
+        dec_teacher0,
+        prefix_0,
+        c0,
+        config.converter_prefix_lengths[0],
+        config.num_heads,
+        rope_theta,
+        attn_backend=attn_backend,
+    )
+    recons_p2[0] = recons_0
+
+    k = T % c0
+    if k > 0:
+        next_state = local_decoder_predict_next(
+            params.decoders[0],
+            prefix_0[:, -1:, :, :],
+            dec_teacher0[:, T - k :, :],
+            config.converter_prefix_lengths[0],
+            config.num_heads,
+            rope_theta,
+            attn_backend=attn_backend,
+        )
+    else:
+        next_state = local_decoder_predict_next(
+            params.decoders[0],
+            converter_next_prefix(
+                params.converters[0],
+                token_parent,
+                config.converter_prefix_lengths[0],
+                config.decoder_hidden_sizes[0],
+            ),
+            dec_teacher0[:, T:, :],
+            config.converter_prefix_lengths[0],
+            config.num_heads,
+            rope_theta,
+            attn_backend=attn_backend,
+        )
+
+    rec_losses = []
+    for l in range(L):
+        x = streams[l] if l > 0 else dec_teacher0
+        xh = recons_p2[l]
+        if x.shape[1] == 0:
+            rec_losses.append(jnp.zeros((), dtype=jnp.float32))
+        else:
+            rec_losses.append(jnp.mean(cosine_distance(xh, x)))
+
+    hf_states = jnp.concatenate([recons_0[:, 1:, :], next_state], axis=1)
+    logits = apply_lm_head(params, hf_states)
+    out = PhotonOutput(
+        logits=logits,
+        last_hidden_state=recons_0,
+        next_state=next_state,
+        recursive_loss=jnp.sum(jnp.stack(rec_losses)),
+        rec_losses=tuple(rec_losses),
+        encoder_streams=tuple(streams[:-1]) + (streams_rec_L,),
+        reconstructions=tuple(recons_p2),
+    )
+    return out, latent_rec_loss

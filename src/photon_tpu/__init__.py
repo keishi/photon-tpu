@@ -8,7 +8,13 @@ from .generate import (
     photon_decode,
     photon_generate,
 )
-from .model import PhotonParams, init_photon_params, photon_forward
+from .model import (
+    PhotonParams,
+    init_photon_params,
+    latent_reconstruction_loss,
+    photon_forward,
+    photon_forward_recgen_train,
+)
 from .pricing import (
     HARDWARE_PROFILES,
     HardwareProfile,
@@ -47,11 +53,13 @@ __all__ = [
     "hierarchical_prefill",
     "init_photon_params",
     "init_vanilla_params",
+    "latent_reconstruction_loss",
     "make_data_parallel_mesh",
     "memory_report",
     "next_token_logits",
     "photon_decode",
     "photon_forward",
+    "photon_forward_recgen_train",
     "photon_generate",
     "photon_params_from_torch",
     "replicate_params",

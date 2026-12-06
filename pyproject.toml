@@ -22,10 +22,14 @@ parity = [
     "transformers",
     "photon-lm @ git+https://github.com/arumada-5u/verify-photon.git",
 ]
+train = [
+    "tokenizers>=0.19",
+    "huggingface_hub>=0.23",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "."]

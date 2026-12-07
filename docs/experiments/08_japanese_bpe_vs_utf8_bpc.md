@@ -35,7 +35,7 @@ Prepared from `globis-university/aozorabunko-clean` (modern/new-kana/new-kanji w
 2. **PHOTON's equal-FLOP quality gap is remarkably consistent across both tokenizers (`+2.5%–2.8%` BPC):**
    - `bpe4k`: `4.1328` (Vanilla) -> **`4.2484`** (`A1`, **`+2.80%`**) -> **`4.2385`** (`L=2 Pred`, **`+2.56%`**).
    - `utf8`: `4.6380` (Vanilla) -> **`4.7525`** (`A1`, **`+2.47%`**) -> **`4.7675`** (`L=2 Pred`, **`+2.79%`**).
-3. **`L=2 predictive_parent` (`16:1`) beats `A1` (`4:1`) on `bpe4k` BPC (`4.2385` vs `4.2484`):** With `2.70×` more tokens (`135M` vs `50M`) than Vanilla at fixed FLOPs, Japanese `L=2` (`192.08M` chars seen, `1.159` epochs) closes to within `+0.1057` BPC of Vanilla (`+0.0099` BPC *better* than `A1`) and nearly matches `A1` on `utf8` (`4.7675` vs `4.7525`).
+3. **`L=2 predictive_parent` (`16:1`) beats `A1` (`4:1`) on `bpe4k` BPC (`4.2385` vs `4.2484`):** With `2.70×` more tokens (`135M` vs `50M`) than Vanilla at fixed FLOPs, Japanese `L=2` (`192.08M` chars seen, `1.159` effective epochs vs. `0.776` for `A1` and `0.429` for `Vanilla`) closes to within `+0.1057` BPC of Vanilla (`+0.0099` BPC *better* than `A1`) and nearly matches `A1` on `utf8` (`4.7675` vs `4.7525`). Checking `history.jsonl` confirms `L=2` did not overfit on a tiny corpus: it passed `1.030` epochs (`120.0M` tok) at `val_loss=4.0572` (`57.81` PPL) and reached `4.0400` (`56.83` PPL) at `1.159` epochs while beating `A1` on unseen `raw_val.txt` BPC (`4.2385` vs `4.2484`), though at equal epochs (`~0.78`) `A1` still leads (`4.0377` vs `~4.14`).
 4. **Why `slot0_gap` is `+0.145–0.147` nats on `bpe4k` vs `+0.009–0.010` nats on `utf8`:** Relative to the lower entropy per UTF-8 byte (`~1.05` nats/byte vs `~3.98` nats/BPE token), the unnormalized byte-level `slot_0` cliff looks small (`+0.009` to `+0.010`), yet the split-boundary diagnostic below reveals that PHOTON's byte-level penalty concentrates on multi-byte continuation boundaries.
 
 ---
@@ -51,6 +51,18 @@ Measured over `val.bin` continuations (`prefix_len=64`, separating UTF-8 continu
 | **`ja_utf8_l2_pred`** | `0.8158` (`+0.0101`) | `1.1692` (`+0.0335`) | `0.8231` | `1.1758` | `+0.3527` | **`+0.0150` / `+0.0424`** (`2.83×` larger on splits) |
 
 Continuation bytes (`0x80..0xBF`) carry more residual uncertainty even in Vanilla (`1.1357` vs `0.8057` lead) because Japanese leading bytes (`0xE3` vs `0xE4..0xE9`) identify the Unicode block while continuation bytes pinpoint the exact kana/kanji. Crucially, **PHOTON's accuracy deficit vs. Vanilla is `~2.8×` larger at mid-character split boundaries (`+0.040–0.042` nats on `slot0_split`) and continuation bytes (`+0.029–0.034` nats) than at character-aligned boundaries (`+0.014–0.015` nats)**—confirming that fixed `C=4` slicing breaks multi-byte Japanese characters (`66.31%` of boundaries) even when corpus-average `slot0_gap` looks small (`+0.010`).
+
+### 4-Slot Spillover Check (`aligned` vs. `split` chunks, `split_rate = 0.6629`)
+
+Splitting `val.bin` into aligned vs. split `C=4` chunks across all four slots via [evaluation/eval_phase_ensembling.py](../../evaluation/eval_phase_ensembling.py) confirms whether mid-character boundary cuts poison downstream chunk slots:
+
+| Model (`utf8`) | Aligned (`slot_0 / slot_1 / slot_2 / slot_3`) | Split (`slot_0 / slot_1 / slot_2 / slot_3`) | Excess vs Vanilla (`Aligned` `s0..s3`) | Excess vs Vanilla (`Split` `s0..s3`) |
+|---|---|---|---|---|
+| **`ja_utf8_vanilla`** | `0.8081 / 1.0475 / 1.2140 / 0.8119` | `1.1334 / 1.0140 / 0.9289 / 1.1312` | `—` | `—` |
+| **`ja_utf8_a1`** | `0.8222 / 1.0642 / 1.2448 / 0.8203` | `1.1736 / 1.0357 / 0.9384 / 1.1619` | `+0.0141 / +0.0167 / +0.0308 / +0.0084` | **`+0.0402`** `/ +0.0217 / +0.0095 /` **`+0.0307`** |
+| **`ja_utf8_l2_pred`** | `0.8231 / 1.0741 / 1.2474 / 0.8202` | `1.1758 / 1.0374 / 0.9393 / 1.1674` | `+0.0150 / +0.0266 / +0.0334 / +0.0083` | **`+0.0424`** `/ +0.0234 / +0.0104 /` **`+0.0362`** |
+
+The PHOTON penalty tracks continuation bytes (`s0_split`, `s2_aligned` = 3rd byte of a 3-byte char, and `s3_split` = crossing the next boundary) without blowing up `slot_1` (`+0.0217` split vs `+0.0167` aligned), accounting for ~15–20% (`~0.018–0.025` BPC) of PHOTON's `+0.1145` BPC gap on UTF-8. Character-aligned padded UTF-8 is therefore demoted to lower priority (`P3`) behind Dual-Phase Staggered PHOTON and `1K–16K` Long-Context Recall.
 
 ---
 

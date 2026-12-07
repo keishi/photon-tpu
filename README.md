@@ -4,9 +4,9 @@
 [![Train M1 In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/keishi/photon-tpu/blob/main/notebooks/train_nanophoton.ipynb)
 [![Benchmark In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/keishi/photon-tpu/blob/main/notebooks/photon_tpu_benchmark.ipynb)
 
-**An unofficial, largely vibe-coded JAX implementation of Fujitsu's PHOTON architecture, with GPU/TPU execution, training, model conversion, and experimental architectural variants.**
+**An unofficial, completely 100% vibe-coded JAX implementation of Fujitsu's PHOTON architecture, with GPU/TPU execution, training, model conversion, and experimental architectural variants.**
 
-> This is a personal research playground built with AI coding agents. The goal is to explore what makes PHOTON interesting, rather than faithfully reproduce Fujitsu's production implementation. Expect bugs, experimental code, and changing conclusions.
+> This entire repository is 100% vibe-coded with AI coding agents as a personal research playground, provided as-is with no warranties or responsibility of any kind. The goal is to explore what makes PHOTON interesting rather than faithfully reproduce Fujitsu's production implementation. Expect bugs, experimental code, and changing conclusions.
 
 Native JAX/XLA/Pallas implementation of Fujitsu's **PHOTON** (*Parallel Hierarchical Operation for TOp-down Networks*, [arXiv:2512.20687](https://arxiv.org/abs/2512.20687)), featuring a runnable trained **`PHOTON A1`** workflow, one-GPU training and **`NanoVanilla -> PHOTON A1-13L`** adaptation recipes, an interactive Google Colab TPU playground, and controlled `L=2` studies (`predictive_parent`, closed-loop `HierGen`, deployment-path `C+`, and token feedback).
 

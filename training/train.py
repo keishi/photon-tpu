@@ -40,6 +40,7 @@ def build_model_config(
     scale: str = "nano30m",
     *,
     vocab_size: int | None = None,
+    converter_alignment: str = "previous_parent",
 ) -> PhotonConfig | VanillaConfig:
     """Build matched PHOTON or Vanilla config for the requested scale."""
     norm_scale = scale.lower().replace("_", "")
@@ -55,10 +56,63 @@ def build_model_config(
         raise ValueError(f"unknown scale for vanilla: {scale}")
 
     if variant in ("photon_a", "photon_b", "photon_c"):
+        vs = int(vocab_size or 4096)
+        overrides["converter_alignment"] = converter_alignment
         if norm_scale == "tiny":
             return PhotonConfig.tiny(**overrides)
         if norm_scale in ("nano30m", "nano"):
             return PhotonConfig.nano_30m(**overrides)
+        if norm_scale == "nanoa1":
+            return PhotonConfig(
+                vocab_size=vs,
+                num_levels=1,
+                chunk_sizes=(4,),
+                encoder_hidden_sizes=(96, 384),
+                decoder_hidden_sizes=(384, 384),
+                encoder_layers=(6,),
+                decoder_layers=(6,),
+                chunker_types=("pure_concat",),
+                converter_prefix_lengths=(2,),
+                converter_alignment=converter_alignment,
+                num_heads=6,
+                intermediate_size=1024,
+                tie_word_embeddings=False,
+                max_position_embeddings=2048,
+            )
+        if norm_scale == "nanoa2":
+            return PhotonConfig(
+                vocab_size=vs,
+                num_levels=2,
+                chunk_sizes=(2, 2),
+                encoder_hidden_sizes=(192, 384, 384),
+                decoder_hidden_sizes=(384, 384, 384),
+                encoder_layers=(3, 3),
+                decoder_layers=(3, 3),
+                chunker_types=("pure_concat", "paper_concat"),
+                converter_prefix_lengths=(2, 2),
+                converter_alignment=converter_alignment,
+                num_heads=6,
+                intermediate_size=1024,
+                tie_word_embeddings=False,
+                max_position_embeddings=2048,
+            )
+        if norm_scale == "nanoa3":
+            return PhotonConfig(
+                vocab_size=vs,
+                num_levels=2,
+                chunk_sizes=(4, 4),
+                encoder_hidden_sizes=(96, 384, 384),
+                decoder_hidden_sizes=(384, 384, 384),
+                encoder_layers=(2, 2),
+                decoder_layers=(6, 2),
+                chunker_types=("pure_concat", "paper_concat"),
+                converter_prefix_lengths=(2, 2),
+                converter_alignment=converter_alignment,
+                num_heads=6,
+                intermediate_size=1024,
+                tie_word_embeddings=False,
+                max_position_embeddings=2048,
+            )
         raise ValueError(f"unknown scale for {variant}: {scale}")
 
     raise ValueError(f"unknown variant {variant!r}; choose from {VARIANTS}")
@@ -187,6 +241,7 @@ def train_model(
     self_feed_prob: float = 0.5,
     dtype: str = "bfloat16",
     attn_backend: str = "auto",
+    converter_alignment: str = "previous_parent",
     seed: int = 42,
     data_seed: int = 1337,
     resume: bool = False,
@@ -204,7 +259,12 @@ def train_model(
     if vocab_size is None and meta_path.exists():
         vocab_size = int(json.loads(meta_path.read_text())["vocab_size"])
 
-    cfg = build_model_config(variant, scale, vocab_size=vocab_size)
+    cfg = build_model_config(
+        variant,
+        scale,
+        vocab_size=vocab_size,
+        converter_alignment=converter_alignment,
+    )
     compute_dtype = jnp.bfloat16 if dtype == "bfloat16" else jnp.float32
     micro_batch = batch_size // grad_accum
     tokens_per_step = batch_size * seq_len
@@ -480,6 +540,7 @@ def train_model(
                 config=cfg,
                 extra_meta={
                     "scale": scale,
+                    "converter_alignment": getattr(cfg, "converter_alignment", None),
                     "val_loss": val_loss,
                     "wall_s": wall_s,
                     "rec_loss_weight": rec_loss_weight,
@@ -503,6 +564,7 @@ def train_model(
     summary = {
         "variant": variant,
         "scale": scale,
+        "converter_alignment": getattr(cfg, "converter_alignment", None),
         "param_count": param_count,
         "vocab_size": cfg.vocab_size,
         "seq_len": seq_len,
@@ -527,7 +589,11 @@ def train_model(
 def main(argv: list[str] | None = None) -> dict:
     parser = argparse.ArgumentParser(description="Train M1 NanoVanilla / NanoPHOTON-A/B/C")
     parser.add_argument("--variant", choices=list(VARIANTS), required=True)
-    parser.add_argument("--scale", choices=["tiny", "nano30m"], default="nano30m")
+    parser.add_argument(
+        "--scale",
+        choices=["tiny", "nano30m", "nano_a1", "nano_a2", "nano_a3"],
+        default="nano30m",
+    )
     parser.add_argument("--vocab-size", type=int, default=None)
     parser.add_argument("--data-dir", type=str, required=True)
     parser.add_argument("--out-dir", type=str, required=True)
@@ -560,6 +626,11 @@ def main(argv: list[str] | None = None) -> dict:
         choices=["auto", "pallas", "cudnn", "chunked_xla", "xla"],
         default="auto",
     )
+    parser.add_argument(
+        "--converter-alignment",
+        choices=["previous_parent", "predictive_parent"],
+        default="previous_parent",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--data-seed", type=int, default=1337)
     parser.add_argument("--resume", action="store_true")
@@ -591,6 +662,7 @@ def main(argv: list[str] | None = None) -> dict:
         self_feed_prob=args.self_feed_prob,
         dtype=args.dtype,
         attn_backend=args.attn_backend,
+        converter_alignment=args.converter_alignment,
         seed=args.seed,
         data_seed=args.data_seed,
         resume=args.resume,

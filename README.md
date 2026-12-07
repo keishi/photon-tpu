@@ -1,117 +1,122 @@
 # photon-tpu
 
-[![Benchmark In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/keishi/photon-tpu/blob/main/notebooks/photon_tpu_benchmark.ipynb)
+[![Playground In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/keishi/photon-tpu/blob/main/notebooks/photon_tpu_playground.ipynb)
 [![Train M1 In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/keishi/photon-tpu/blob/main/notebooks/train_nanophoton.ipynb)
+[![Benchmark In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/keishi/photon-tpu/blob/main/notebooks/photon_tpu_benchmark.ipynb)
 
-Native, TPU-optimized JAX/XLA/Pallas implementation of Fujitsu's **PHOTON** (*Parallel Hierarchical Operation for TOp-down Networks*, [arXiv:2512.20687](https://arxiv.org/abs/2512.20687)) designed for Google Cloud TPUs (`v5e-1`, `v2-8`, `v6e`), with exact numerical parity against [`arumada-5u/verify-photon`](https://github.com/arumada-5u/verify-photon), verified Round 1 inference benchmarks on TPU `v5e-1`, and a controlled Milestone M1 training/RecGen-evaluation suite.
+**An unofficial, largely vibe-coded JAX implementation of Fujitsu's PHOTON architecture, with GPU/TPU execution, training, model conversion, and experimental architectural variants.**
 
-## TPU v5e-1 Benchmark Highlights
+> This is a personal research playground built with AI coding agents. The goal is to explore what makes PHOTON interesting, rather than faithfully reproduce Fujitsu's production implementation. Expect bugs, experimental code, and changing conclusions.
 
-Measured on `1x TPU v5 lite` (`v5e-1`, 16 GiB HBM, 819 GB/s peak HBM BW, 197 TFLOP/s BF16 MXU) with seeded random `bfloat16` weights (`attn_backend=auto`, Pallas FlashAttention) — see full report & caveats in [BENCHMARK_TPU_V5E.md](BENCHMARK_TPU_V5E.md). Hardware equivalence (`recgen_parallel == recgen_sequential`) passed on the same `v5e-1` device.
+Native JAX/XLA/Pallas implementation of Fujitsu's **PHOTON** (*Parallel Hierarchical Operation for TOp-down Networks*, [arXiv:2512.20687](https://arxiv.org/abs/2512.20687)), featuring a runnable trained **`PHOTON A1`** workflow, one-GPU training and **`NanoVanilla -> PHOTON A1-13L`** adaptation recipes, an interactive Google Colab TPU playground, and controlled `L=2` studies (`predictive_parent`, closed-loop `HierGen`, deployment-path `C+`, and token feedback).
 
-- **Speed-of-light Vanilla baseline (`tpu600m`, `head_dim=128`, `B=1`):** Hits **94.0% of TPU `v5e-1` HBM bandwidth (`769.8 / 819 GB/s`) at 1K** and **80.4% (`658.5 GB/s`) at 32K**.
+> Full write-up, measurements, and failure analyses: [`docs/TRAINING_AND_ADAPTING_PHOTON.md`](docs/TRAINING_AND_ADAPTING_PHOTON.md)
+
+## Quickstart: Train, Export & Run Locally or in Colab TPU
+
+Pretrained checkpoints and datasets are kept local (not hosted as GitHub Release assets). You can train `NanoVanilla` and `PHOTON A1` from scratch in ~7 minutes on a single GPU or in Google Colab ([`notebooks/train_nanophoton.ipynb`](https://colab.research.google.com/github/keishi/photon-tpu/blob/main/notebooks/train_nanophoton.ipynb)), then explore them interactively in [`notebooks/photon_tpu_playground.ipynb`](https://colab.research.google.com/github/keishi/photon-tpu/blob/main/notebooks/photon_tpu_playground.ipynb):
+
+```bash
+# 1. Prepare TinyStories 4K BPE dataset and train NanoVanilla + PHOTON A1 (~7 min each on 1 GPU)
+.venv/bin/python -m training.data --out-dir data/tinystories_4k
+JAX_PLATFORMS=cuda JAX_SKIP_CUDA_CONSTRAINTS_CHECK=1 \
+  .venv/bin/python -m training.train --variant vanilla --scale nano30m \
+  --data-dir data/tinystories_4k --out-dir checkpoints/m1_rtx5080/vanilla --max-tokens 100000000
+JAX_PLATFORMS=cuda JAX_SKIP_CUDA_CONSTRAINTS_CHECK=1 \
+  .venv/bin/python -m training.train --variant photon_a --scale nano_a1 \
+  --data-dir data/tinystories_4k --out-dir checkpoints/m1_rtx5080/photon_a1 --max-tokens 100000000
+
+# 2. Export compact (~40 MB BF16) self-contained bundles into dist/release_v0.1/
+.venv/bin/python scripts/export_release.py
+
+# 3. Run side-by-side story generation + timing against NanoVanilla
+JAX_PLATFORMS=cuda JAX_SKIP_CUDA_CONSTRAINTS_CHECK=1 \
+  .venv/bin/python demo/generate_story.py \
+  --prompt "Once upon a time, a little rabbit named Pip found a shiny red key" \
+  --max-new-tokens 160 \
+  --compare-speed
+```
+
+## One-GPU Results Summary (RTX 5080, TinyStories 4K)
+
+For the v0.1 release, **`PHOTON A1` (`L=1, C=(4,)`)** is the supported trained model. All two-level (`L=2, C=(4,4)`) variants are preserved as documented research configurations.
+
+| Model / Study | Config & Execution Path | Params | Val PPL (Full / Cont) | `256+512` (`B=16`) Decode | `256+512` State / sample | Greedy `rep4` |
+|---|---|---:|---:|---:|---:|---:|
+| **`NanoVanilla`** (`100M` tok) | `13L, D=384` (Standard AR) | 26.16M | **3.87 / 3.69** | 29,614 tok/s | 14.625 MiB | 6.75% |
+| **`PHOTON A1`** (`100M` tok, **supported**) | `L=1, C=(4,), enc=6, dec=6` (`A1` decode) | 25.08M | **4.98 / 4.80** | **52,450 tok/s (`1.77×`)** | **1.707 MiB (`8.57×` smaller)** | **3.97%** |
+| **`A1-13L` Converted** (`20M` adapt + KD) | `L=1, C=(4,), enc=6, dec=7` (`100%` Vanilla weights) | 27.05M | 5.68 / 5.49 (`9.11` rnd) | **48,763 tok/s (`1.65×`)** | **1.710 MiB (`8.55×` smaller)** | **2.12%** |
+| **`A_pred` HierGen** (`100M` tok) | `L=2, C=(4,4), predictive_parent` (closed-loop) | 25.97M | 5.49 / 5.31 | 29,973 tok/s | 1.077 MiB | **3.57%** |
+| **`C+ @ 10M` / `fb_block_token`** | `L=2, C=(4,4)` (open-loop `RecGen` / 16-tok feedback) | 25.97M | `39.79` / `14.28` | `548.3K` / `397.7K` tok/s | `0.233` / `0.236` MiB | 74.1% / 21.8% |
+
+- **Adaptation takeaway:** Reusing all `26.16M` `NanoVanilla` weights (`conv_b_distill`, `20M` tokens, `3.12e+15` FLOPs including `34.8%` teacher forward inference) cuts continuation PPL from **`9.11`** (random init + KD) to **`5.49`** while retaining **`1.65×`** decode throughput and **`8.55×`** smaller KV state, though a quality gap to the teacher remains.
+
+## One-GPU Training & Adaptation Recipes
+
+```bash
+# 1. Prepare TinyStories 4K BPE dataset
+.venv/bin/python -m training.data --out-dir data/tinystories_4k
+
+# 2. Train NanoVanilla (100M tokens) and supported PHOTON A1 (100M tokens)
+JAX_PLATFORMS=cuda JAX_SKIP_CUDA_CONSTRAINTS_CHECK=1 \
+  .venv/bin/python -m training.train --variant vanilla --scale nano30m \
+  --data-dir data/tinystories_4k --out-dir checkpoints/m1_rtx5080/vanilla --max-tokens 100000000
+
+JAX_PLATFORMS=cuda JAX_SKIP_CUDA_CONSTRAINTS_CHECK=1 \
+  .venv/bin/python -m training.train --variant photon_a --scale nano_a1 \
+  --data-dir data/tinystories_4k --out-dir checkpoints/m1_rtx5080/photon_a1 --max-tokens 100000000
+
+# 3. Adapt NanoVanilla -> PHOTON A1-13L (20M unseen tokens + knowledge distillation)
+JAX_PLATFORMS=cuda JAX_SKIP_CUDA_CONSTRAINTS_CHECK=1 \
+  .venv/bin/python -m training.convert_vanilla --arm conv_b_distill \
+  --teacher-checkpoint checkpoints/m1_rtx5080/vanilla/checkpoints/step_0006104_tok_100007936 \
+  --data-dir data/tinystories_4k --out-dir checkpoints/m1_rtx5080/conv_b_distill
+```
+
+## TPU `v5e-1` Long-Context (`600M`) Benchmark Highlights
+
+A `768`-token GPU run does not exercise the long-context KV-cache bottleneck. Round 1 TPU `v5e-1` (`16 GiB` HBM, `819 GB/s`) scaling measurements (`tpu600m`, `head_dim=128`, seeded random `bfloat16` weights, `attn_backend=auto` Pallas FlashAttention — full report & caveats in [BENCHMARK_TPU_V5E.md](BENCHMARK_TPU_V5E.md)):
 
 | Benchmark (`tpu600m`, `head_dim=128`) | `vanilla` | `photon_hiergen_tf`† | `photon_recgen_seq` | `photon_recgen_parallel` |
 |---|---:|---:|---:|---:|
 | **32K+128 (`B=1`) TTFT** | `3,752.4 ms` | `77.5 ms` (**48.4×**) | `66.8 ms` (**56.2×**) | **`66.7 ms` (56.2×)** |
 | **32K+128 (`B=1`) Decode** | `152.1 tok/s` | `1,441.8 tok/s` (**9.5×**) | `1,729.8 tok/s` (**11.4×**) | **`5,154.8 tok/s` (33.9×)** (`94.7%` of 1K) |
-| **32K+128 (`B=1`) Total** | `4,594.1 ms` | `166.3 ms` (**27.6×**) | `140.8 ms` (**32.6×**) | **`91.6 ms` (50.2×)** |
 | **32K KV State / sample** | `3,084.0 MiB` | `241.0 MiB` (**-92.2%**) | `48.3 MiB` (**-98.4%**) | **`48.3 MiB` (-98.4%)** |
-| **DE `128+2048` (`B=16`, same batch)** | `2,087.8 tok/s` (`1.18%` MXU) | `22,448.0 tok/s` (`5.21%`) | `30,899.4 tok/s` (`6.25%`) | **`74,664.6 tok/s` (35.8×, 15.11% MXU)** |
-| **DE `128+2048` (`B=128`, peak chip)** | OOM at `B=32` (`15.91G > 15.75G`) | `79,169.7 tok/s` (`18.37%`) | `111,004.6 tok/s` (`22.47%`) | **`208,005.6 tok/s` (99.6× ceiling, 42.10% MXU, 1.83 GiB live HBM)** |
-
-- **Exact ACL `paper600m` (`head_dim=52`):** `photon_recgen_parallel` reaches **54.2×** total speedup at `32K+128` (`227.1 ms` vs. `12,315.0 ms`) and **`130,180 tok/s` (`29.16% MXU`)** at `DE B=128`.
+| **DE `128+2048` (`B=16`)** | `2,087.8 tok/s` | `22,448.0 tok/s` | `30,899.4 tok/s` | **`74,664.6 tok/s` (35.8×)** |
 
 <sub>†`photon_hiergen_tf` implements training-consistent `hiergen_teacher_forced`, distinct from ACL-final Definition B.2 (`hiergen_paper`), and is reported separately from autonomous RecGen.</sub>
 
-## Key TPU Optimizations
-
-1. **O(1)-Decoder Lazy Hierarchical Prefill (`photon_prefill_core`)**: Prefill runs the bottom-up encoder once and decodes **only the 1–2 boundary chunks** needed at levels `L-1..1` to initialize decode prefixes — skipping `D^(0)`, `rec_losses`, and `[B, T, V]` prompt logits completely.
-2. **$O(S)$-Memory Attention (`--attn-backend auto`)**:
-   - **Pallas FlashAttention** (`jax.experimental.pallas.ops.tpu.flash_attention`) for causal prefill on TPU v4+/v5e+/v6e (`S >= 256`, end-padded to multiples of 128).
-   - **Chunked Online-Softmax FlashAttention in Pure XLA** (`_chunked_xla_causal_attention`) via `jax.lax.scan` over `[256, 512]` tiles — avoiding quadratic $O(S^2)$ attention matrices at `16K–32K` context lengths on TPU v2-8 and CPU.
-3. **TPU-Native BNTD KV Layout & Buffer Donation**: Static preallocated KV buffers use `[B, num_heads, max_len, head_dim]` updated via `jax.lax.dynamic_update_slice`, with `donate_argnums` in decode scans to avoid HBM buffer duplication.
-4. **Fused SwiGLU (`gate_up_proj`)**: Combines `gate_proj` and `up_proj` into a single `[dim, 2 * hidden]` MXU matmul per block.
-5. **Folded-Chunk Meta-Context `jax.lax.scan` (`recgen_parallel`)**: Decodes complete meta-contexts (`16` tokens for `C = [4, 4]`) by folding independent child chunks (`B * G`) into the batch axis for higher TPU MXU occupancy while retaining only the coarsest encoder KV stream (`16×–64×` smaller KV traffic).
-
-> **Note on HierGen schedules**: `--models photon_hiergen_tf` benchmarks this implementation's training-consistent `hiergen_teacher_forced` schedule (every completed chunk is re-encoded from real teacher/generated tokens), which is distinct from the paper's formal ACL-final Definition B.2 (`hiergen_paper`) schedule.
-
 ## Project Structure
 
+- `docs/TRAINING_AND_ADAPTING_PHOTON.md`: Master write-up, adaptation results, and `L=2` failure analyses
 - `BENCHMARK_TPU_V5E.md`: Complete Round 1 `1x TPU v5e-1` inference benchmark report (`paper600m` & `tpu600m`)
-- `src/photon_tpu/config.py`: `PhotonConfig` and `VanillaConfig` (`tiny`, `nano_30m`, `paper_600m`, `paper_900m`, `paper_1200m`, `tpu_600m`)
-- `src/photon_tpu/nn.py`: Fused SwiGLU, BNTD causal attention, Pallas FlashAttention, chunked XLA FlashAttention-2
-- `src/photon_tpu/model.py`: Bottom-up encoder, converters, local decoders, `photon_forward`, `photon_prefill_core`, `photon_forward_recgen_train`, `latent_reconstruction_loss`
-- `src/photon_tpu/cache.py`: Static BNTD `HierarchicalCache` / `VanillaKVCache` PyTrees & `memory_report`
-- `src/photon_tpu/generate.py`: `hierarchical_prefill`, `recgen_parallel`, `recgen_sequential`, `hiergen_teacher_forced`
-- `src/photon_tpu/vanilla.py`: Matched Vanilla Transformer baseline
-- `src/photon_tpu/weights.py`: PyTorch `verify-photon` converter, `count_params`, `count_recgen_decode_params`
-- `src/photon_tpu/sharding.py`: Data-parallel `Mesh` / `NamedSharding` helpers for multi-chip TPUs (`v2-8`)
-- `src/photon_tpu/pricing.py`: Colab/GCP TPU hardware profiles, `tokens_per_dollar`, `tpm_state`, analytical HBM bandwidth & MXU utilization
-- `training/`: Shared 4K BPE TinyStories pipeline (`data.py`), pure-JAX AdamW (`optim.py`), `.npz` checkpointing (`checkpoint.py`), and controlled 4-model trainer (`train.py`)
-- `evaluation/`: Standard + autonomous RecGen-conditioned perplexity (`perplexity.py`) and repetition / speed / comparison-table evaluation (`recgen_quality.py`)
-- `benchmarks/run_benchmark.py` & `benchmarks/plot_results.py`: Batch-sweep and 1K→32K context-scaling benchmark CLI & plotter
-- `notebooks/photon_tpu_benchmark.ipynb`: Ready-to-run Google Colab TPU `v5e-1` inference benchmark notebook
-- `notebooks/train_nanophoton.ipynb`: Controlled 4-variant NanoPHOTON training & RecGen evaluation notebook
+- `demo/generate_story.py`: Side-by-side interactive story generator & speed/KV comparison CLI
+- `scripts/export_release.py`: Compact `bfloat16_u16` inference bundle exporter (`.tar.gz` + SHA256 `manifest.json`)
+- `src/photon_tpu/`: Pure-JAX/Pallas PHOTON & Vanilla implementation (`config.py`, `nn.py`, `model.py`, `cache.py`, `generate.py`, `vanilla.py`, `weights.py`, `sharding.py`, `pricing.py`)
+- `training/`: 4K BPE TinyStories pipeline (`data.py`), AdamW with `trainable_mask` (`optim.py`), full & compact BF16 checkpointing (`checkpoint.py`), pretrainer (`train.py`), `L=2` continuation/feedback runner (`continue_study.py`), and `NanoVanilla -> A1-13L` converter (`convert_vanilla.py`)
+- `evaluation/`: Perplexity & `p % 4`/`p % 16` diagnostics (`perplexity.py`), repetition/throughput evaluation (`recgen_quality.py`), and conversion evaluation (`eval_conversion_study.py`)
+- `notebooks/photon_tpu_playground.ipynb`: Interactive Colab TPU playground using trained `A1` & `NanoVanilla` weights
+- `notebooks/train_nanophoton.ipynb`: Controlled NanoPHOTON training notebook in Colab
+- `notebooks/photon_tpu_benchmark.ipynb`: TPU `v5e-1` random-weight scaling benchmark notebook
 
-## Installation
+## Installation & Tests
 
-### Local CPU development & parity tests
+### Local CPU development & tests
 ```bash
 uv venv --python 3.12
 uv pip install --index-url https://download.pytorch.org/whl/cpu torch
 uv pip install -e ".[dev]" transformers "git+https://github.com/arumada-5u/verify-photon.git"
-.venv/bin/pytest -v
+JAX_PLATFORMS=cpu .venv/bin/pytest -q tests/
 ```
 
 ### Google Colab TPU (`v5e-1` / `v2-8`)
-Install without overriding Colab's preinstalled `jax[tpu]`/`libtpu`:
 ```bash
-git clone https://github.com/keishi/photon-tpu.git
-cd photon-tpu
-pip install --no-deps -e .
+git clone https://github.com/keishi/photon-tpu.git && cd photon-tpu
+pip install --no-deps -e . && pip install -q tokenizers matplotlib
 ```
-Or launch [notebooks/photon_tpu_benchmark.ipynb](https://colab.research.google.com/github/keishi/photon-tpu/blob/main/notebooks/photon_tpu_benchmark.ipynb) directly in Google Colab.
-
-## TPU v5e-1 Benchmark Matrix
-
-```bash
-# Batch-size sweep (1, 4, 16, 32, 64, 128) on paper600m / tpu600m
-python benchmarks/run_benchmark.py \
-  --scale tpu600m \
-  --models vanilla photon_hiergen_tf photon_recgen_seq photon_recgen_parallel \
-  --regimes pf de \
-  --batch-sizes 1 4 16 32 64 128 \
-  --dtype bfloat16 \
-  --attn-backend auto \
-  --out results/tpu_tpu600m_batch.json
-
-# Context-length scaling (1K -> 32K)
-python benchmarks/run_benchmark.py \
-  --scale tpu600m \
-  --models vanilla photon_hiergen_tf photon_recgen_seq photon_recgen_parallel \
-  --regimes ctx1k ctx4k ctx8k ctx16k ctx32k \
-  --batch-sizes 1 \
-  --dtype bfloat16 \
-  --attn-backend auto \
-  --out results/tpu_tpu600m_ctx.json
-
-python benchmarks/plot_results.py results/tpu_tpu600m_ctx.json --out results/tpu_tpu600m_ctx.png
-```
-
-## Milestone M1: NanoPHOTON Training & RecGen Evaluation
-
-Controlled 4-variant experiment (`~26M` params, shared `4096`-token ByteLevel BPE tokenizer on TinyStories, identical deterministic batch stream, `ctx=512`, `bfloat16`) comparing:
-- **`vanilla`**: Matched 13-layer Llama Transformer (`26.16M` params)
-- **`photon_a`**: `PhotonConfig.nano_30m()` (`25.97M` params), CE loss only
-- **`photon_b`**: `nano_30m` with latent cosine+L2 reconstruction loss (`rec_loss_weight=1.0`)
-- **`photon_c`**: `nano_30m` with latent reconstruction loss + causally verified RecGen-consistent training (`photon_forward_recgen_train`)
-
-Checkpoints are saved at `10M`, `25M`, `50M`, and `100M` tokens (`--resume` supported for continuing to `300M+`/`1B`). Evaluation measures both teacher-forced validation PPL and **autonomous RecGen-conditioned PPL** alongside 4-gram repetition rate and decode throughput/memory. Launch directly in Colab: [`notebooks/train_nanophoton.ipynb`](https://colab.research.google.com/github/keishi/photon-tpu/blob/main/notebooks/train_nanophoton.ipynb).
 
 ## References
 
 - **PHOTON Paper**: Ichikawa et al., *PHOTON: Hierarchical Autoregressive Modeling for Lightspeed and Memory-Efficient Language Generation* ([arXiv:2512.20687](https://arxiv.org/abs/2512.20687))
 - **PyTorch / HF Reproduction**: [`arumada-5u/verify-photon`](https://github.com/arumada-5u/verify-photon)
 - **Independent Training / Inference & Causality Methodology**: [`Chiytako/photon-experiment`](https://github.com/Chiytako/photon-experiment) ([Zenn writeup](https://zenn.dev/chitako/articles/e76ce82919e39f))
-- **Long-Context 20K TTFT & KV Scaling Protocol**: [Note writeup](https://note.com/kiyo_shin/n/n65182286adea)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import jax
 import jax.numpy as jnp
@@ -74,6 +74,7 @@ class PhotonParams:
     decoders: tuple[DecoderParams, ...]
     embedder: jax.Array | None = None
     lm_head: jax.Array | None = None
+    latent_feedback_blocks: tuple[BlockParams, ...] | None = None
 
 
 @jax.tree_util.register_dataclass
@@ -283,6 +284,50 @@ def init_photon_params(
             * std
         ).astype(dtype)
 
+    latent_feedback_blocks = None
+    if config.feedback_mode == "block_latent":
+        fb_dim = config.encoder_hidden_sizes[1]
+        fb_keys = jax.random.split(_next_key(), config.encoder_layers[0])
+        scale_res = jnp.asarray(1e-3, dtype=dtype)
+        fb_blocks = []
+        for bk in fb_keys:
+            blk = init_block(
+                bk,
+                fb_dim,
+                config.num_heads,
+                config.mlp_ratio,
+                config.block_type,
+                config.intermediate_size,
+                std=std,
+                dtype=dtype,
+            )
+            attn_scaled = replace(
+                blk.attn,
+                out_proj=replace(
+                    blk.attn.out_proj,
+                    weight=blk.attn.out_proj.weight * scale_res,
+                ),
+            )
+            mlp_scaled = blk.mlp
+            if mlp_scaled.down_proj is not None:
+                mlp_scaled = replace(
+                    mlp_scaled,
+                    down_proj=replace(
+                        mlp_scaled.down_proj,
+                        weight=mlp_scaled.down_proj.weight * scale_res,
+                    ),
+                )
+            if mlp_scaled.fc2 is not None:
+                mlp_scaled = replace(
+                    mlp_scaled,
+                    fc2=replace(
+                        mlp_scaled.fc2,
+                        weight=mlp_scaled.fc2.weight * scale_res,
+                    ),
+                )
+            fb_blocks.append(replace(blk, attn=attn_scaled, mlp=mlp_scaled))
+        latent_feedback_blocks = tuple(fb_blocks)
+
     return PhotonParams(
         embed=embed,
         encoder_levels=tuple(encoder_levels),
@@ -290,6 +335,7 @@ def init_photon_params(
         decoders=tuple(decoders),
         embedder=embedder,
         lm_head=lm_head,
+        latent_feedback_blocks=latent_feedback_blocks,
     )
 
 
@@ -446,6 +492,21 @@ def converter_forward(
     )
     shifted = jnp.concatenate([start, parent], axis=1)[:, :G, :]
     prefix = linear(params.expand, shifted)
+    return prefix.reshape(B, G, prefix_length, child_dim)
+
+
+def converter_forward_aligned(
+    params: ConverterParams,
+    parent: jax.Array,
+    prefix_length: int,
+    child_dim: int,
+    num_chunks: int | None = None,
+) -> jax.Array:
+    """Direct 1:1 converter expansion without extra parent shift (for predictive parents)."""
+    B, P, _ = parent.shape
+    G = P if num_chunks is None else num_chunks
+    aligned = parent[:, :G, :]
+    prefix = linear(params.expand, aligned)
     return prefix.reshape(B, G, prefix_length, child_dim)
 
 
@@ -622,6 +683,7 @@ def _photon_forward_core(
     token_parent = parent
     prefix0 = None
     prefixes_last = [None] * L
+    use_predictive = config.converter_alignment == "predictive_parent"
 
     for l in reversed(range(L)):
         if l == 0:
@@ -629,13 +691,22 @@ def _photon_forward_core(
         teacher = streams[l] if l > 0 else dec_teacher0
         c = config.chunk_sizes[l]
         num_chunks = (teacher.shape[1] + c - 1) // c
-        prefix = converter_forward(
-            params.converters[l],
-            parent,
-            config.converter_prefix_lengths[l],
-            config.decoder_hidden_sizes[l],
-            num_chunks=num_chunks,
-        )
+        if use_predictive and l < L - 1:
+            prefix = converter_forward_aligned(
+                params.converters[l],
+                parent,
+                config.converter_prefix_lengths[l],
+                config.decoder_hidden_sizes[l],
+                num_chunks=num_chunks,
+            )
+        else:
+            prefix = converter_forward(
+                params.converters[l],
+                parent,
+                config.converter_prefix_lengths[l],
+                config.decoder_hidden_sizes[l],
+                num_chunks=num_chunks,
+            )
         recons[l] = local_decoder_forward(
             params.decoders[l],
             teacher,
@@ -647,7 +718,14 @@ def _photon_forward_core(
             attn_backend=attn_backend,
         )
         g_l = teacher.shape[1] // c
-        if g_l == 0:
+        if use_predictive and l < L - 1:
+            prefixes_last[l] = converter_next_prefix(
+                params.converters[l],
+                parent[:, g_l : g_l + 1, :],
+                config.converter_prefix_lengths[l],
+                config.decoder_hidden_sizes[l],
+            )
+        elif g_l == 0:
             prefixes_last[l] = converter_forward(
                 params.converters[l],
                 parent[:, :0, :],
@@ -662,7 +740,31 @@ def _photon_forward_core(
                 config.converter_prefix_lengths[l],
                 config.decoder_hidden_sizes[l],
             )
-        parent = recons[l]
+        if use_predictive and l > 0:
+            rem_l = teacher.shape[1] - g_l * c
+            if rem_l > 0:
+                next_l = local_decoder_predict_next(
+                    params.decoders[l],
+                    prefix[:, -1:, :, :],
+                    teacher[:, g_l * c :, :],
+                    config.converter_prefix_lengths[l],
+                    config.num_heads,
+                    rope_theta,
+                    attn_backend=attn_backend,
+                )
+            else:
+                next_l = local_decoder_predict_next(
+                    params.decoders[l],
+                    prefixes_last[l],
+                    teacher[:, teacher.shape[1] :, :],
+                    config.converter_prefix_lengths[l],
+                    config.num_heads,
+                    rope_theta,
+                    attn_backend=attn_backend,
+                )
+            parent = jnp.concatenate([recons[l], next_l], axis=1)
+        else:
+            parent = recons[l]
         if l == 0:
             prefix0 = prefix
 
@@ -682,12 +784,7 @@ def _photon_forward_core(
     else:
         next_state = local_decoder_predict_next(
             params.decoders[0],
-            converter_next_prefix(
-                params.converters[0],
-                token_parent,
-                config.converter_prefix_lengths[0],
-                config.decoder_hidden_sizes[0],
-            ),
+            prefixes_last[0],
             dec_teacher0[:, T:, :],
             config.converter_prefix_lengths[0],
             config.num_heads,
@@ -766,111 +863,144 @@ def photon_prefill_core(
         streams.append(h)
 
     N = [s.shape[1] for s in streams]
-
-    # Plan which recons[l] index ranges are needed for l = 1 .. L - 1
-    need_idx: dict[int, tuple[int, int] | None] = {}
-    if L >= 2:
-        need_idx[1] = (N[1] - 1, N[1] - 1) if N[1] > 0 else None
-        for l in range(1, L - 1):
-            candidates: list[int] = []
-            if N[l + 1] > 0:
-                candidates.append(N[l + 1] - 1)
-            rng_l = need_idx[l]
-            if rng_l is not None:
-                C_l = config.chunk_sizes[l]
-                g_lo, g_hi = rng_l[0] // C_l, rng_l[1] // C_l
-                if g_hi >= 1:
-                    candidates.append(max(0, g_lo - 1))
-                    candidates.append(g_hi - 1)
-            need_idx[l + 1] = (min(candidates), max(candidates)) if candidates else None
-
     prefixes_last: list[jax.Array | None] = [None] * L
-    recons_slice: dict[int, jax.Array] = {}
-    recons_offset: dict[int, int] = {}
 
-    for l in reversed(range(1, L)):
-        R_l = config.converter_prefix_lengths[l]
-        D_l = config.decoder_hidden_sizes[l]
-        C_l = config.chunk_sizes[l]
-        if l + 1 == L:
-            parent_stream = streams[L]
-            parent_off = 0
-        elif (l + 1) in recons_slice:
-            parent_stream = recons_slice[l + 1]
-            parent_off = recons_offset[l + 1]
-        else:
-            parent_stream = jnp.zeros(
-                (B, 0, config.decoder_hidden_sizes[l + 1]), dtype=x0.dtype
-            )
-            parent_off = 0
-
-        if N[l + 1] == 0:
-            prefixes_last[l] = converter_forward(
-                params.converters[l], parent_stream[:, :0, :], R_l, D_l, num_chunks=1
+    if config.converter_alignment == "predictive_parent":
+        R_top = config.converter_prefix_lengths[L - 1]
+        D_top = config.decoder_hidden_sizes[L - 1]
+        if N[L] == 0:
+            prefixes_last[L - 1] = converter_forward(
+                params.converters[L - 1], streams[L][:, :0, :], R_top, D_top, num_chunks=1
             )
         else:
-            p_last_idx = (N[l + 1] - 1) - parent_off
-            prefixes_last[l] = converter_next_prefix(
-                params.converters[l],
-                parent_stream[:, p_last_idx : p_last_idx + 1, :],
-                R_l,
-                D_l,
+            prefixes_last[L - 1] = converter_next_prefix(
+                params.converters[L - 1], streams[L][:, N[L] - 1 : N[L], :], R_top, D_top
             )
 
-        rng_l = need_idx[l]
-        if rng_l is not None:
-            g_lo, g_hi = rng_l[0] // C_l, rng_l[1] // C_l
-            num_chunks_slice = g_hi - g_lo + 1
-            if g_lo == 0:
-                start_b = jnp.broadcast_to(
-                    params.converters[l].start_latent,
-                    (B, 1, params.converters[l].start_latent.shape[-1]),
-                )
-                if g_hi == 0:
-                    p_inputs = start_b
-                else:
-                    p_sub = parent_stream[:, 0 - parent_off : g_hi - parent_off, :]
-                    p_inputs = jnp.concatenate([start_b, p_sub], axis=1)
-            else:
-                p_inputs = parent_stream[
-                    :, (g_lo - 1) - parent_off : g_hi - parent_off, :
-                ]
-
-            prefix_slice = linear(params.converters[l].expand, p_inputs).reshape(
-                B, num_chunks_slice, R_l, D_l
-            )
-            t_start = g_lo * C_l
-            t_end = min(N[l], (g_hi + 1) * C_l)
-            teacher_slice = streams[l][:, t_start:t_end, :]
-            recons_slice[l] = local_decoder_forward(
-                params.decoders[l],
-                teacher_slice,
-                prefix_slice,
-                C_l,
-                R_l,
+        for l in reversed(range(0, L - 1)):
+            R_up = config.converter_prefix_lengths[l + 1]
+            C_up = config.chunk_sizes[l + 1]
+            g_up = N[l + 1] // C_up
+            tail_up = streams[l + 1][:, g_up * C_up : N[l + 1], :]
+            next_up = local_decoder_predict_next(
+                params.decoders[l + 1],
+                prefixes_last[l + 1],
+                tail_up,
+                R_up,
                 config.num_heads,
                 rope_theta,
                 attn_backend="xla",
             )
-            recons_offset[l] = t_start
-
-    # Level 0 prefix_last[0]
-    R_0 = config.converter_prefix_lengths[0]
-    D_0 = config.decoder_hidden_sizes[0]
-    if N[1] == 0:
-        empty_p = (streams[1] if L == 1 else streams[1])[:, :0, :]
-        prefixes_last[0] = converter_forward(
-            params.converters[0], empty_p, R_0, D_0, num_chunks=1
-        )
-    elif L == 1:
-        prefixes_last[0] = converter_next_prefix(
-            params.converters[0], streams[1][:, N[1] - 1 : N[1], :], R_0, D_0
-        )
+            prefixes_last[l] = converter_next_prefix(
+                params.converters[l],
+                next_up,
+                config.converter_prefix_lengths[l],
+                config.decoder_hidden_sizes[l],
+            )
     else:
-        idx1 = (N[1] - 1) - recons_offset[1]
-        prefixes_last[0] = converter_next_prefix(
-            params.converters[0], recons_slice[1][:, idx1 : idx1 + 1, :], R_0, D_0
-        )
+        # Plan which recons[l] index ranges are needed for l = 1 .. L - 1
+        need_idx: dict[int, tuple[int, int] | None] = {}
+        if L >= 2:
+            need_idx[1] = (N[1] - 1, N[1] - 1) if N[1] > 0 else None
+            for l in range(1, L - 1):
+                candidates: list[int] = []
+                if N[l + 1] > 0:
+                    candidates.append(N[l + 1] - 1)
+                rng_l = need_idx[l]
+                if rng_l is not None:
+                    C_l = config.chunk_sizes[l]
+                    g_lo, g_hi = rng_l[0] // C_l, rng_l[1] // C_l
+                    if g_hi >= 1:
+                        candidates.append(max(0, g_lo - 1))
+                        candidates.append(g_hi - 1)
+                need_idx[l + 1] = (min(candidates), max(candidates)) if candidates else None
+
+        recons_slice: dict[int, jax.Array] = {}
+        recons_offset: dict[int, int] = {}
+
+        for l in reversed(range(1, L)):
+            R_l = config.converter_prefix_lengths[l]
+            D_l = config.decoder_hidden_sizes[l]
+            C_l = config.chunk_sizes[l]
+            if l + 1 == L:
+                parent_stream = streams[L]
+                parent_off = 0
+            elif (l + 1) in recons_slice:
+                parent_stream = recons_slice[l + 1]
+                parent_off = recons_offset[l + 1]
+            else:
+                parent_stream = jnp.zeros(
+                    (B, 0, config.decoder_hidden_sizes[l + 1]), dtype=x0.dtype
+                )
+                parent_off = 0
+
+            if N[l + 1] == 0:
+                prefixes_last[l] = converter_forward(
+                    params.converters[l], parent_stream[:, :0, :], R_l, D_l, num_chunks=1
+                )
+            else:
+                p_last_idx = (N[l + 1] - 1) - parent_off
+                prefixes_last[l] = converter_next_prefix(
+                    params.converters[l],
+                    parent_stream[:, p_last_idx : p_last_idx + 1, :],
+                    R_l,
+                    D_l,
+                )
+
+            rng_l = need_idx[l]
+            if rng_l is not None:
+                g_lo, g_hi = rng_l[0] // C_l, rng_l[1] // C_l
+                num_chunks_slice = g_hi - g_lo + 1
+                if g_lo == 0:
+                    start_b = jnp.broadcast_to(
+                        params.converters[l].start_latent,
+                        (B, 1, params.converters[l].start_latent.shape[-1]),
+                    )
+                    if g_hi == 0:
+                        p_inputs = start_b
+                    else:
+                        p_sub = parent_stream[:, 0 - parent_off : g_hi - parent_off, :]
+                        p_inputs = jnp.concatenate([start_b, p_sub], axis=1)
+                else:
+                    p_inputs = parent_stream[
+                        :, (g_lo - 1) - parent_off : g_hi - parent_off, :
+                    ]
+
+                prefix_slice = linear(params.converters[l].expand, p_inputs).reshape(
+                    B, num_chunks_slice, R_l, D_l
+                )
+                t_start = g_lo * C_l
+                t_end = min(N[l], (g_hi + 1) * C_l)
+                teacher_slice = streams[l][:, t_start:t_end, :]
+                recons_slice[l] = local_decoder_forward(
+                    params.decoders[l],
+                    teacher_slice,
+                    prefix_slice,
+                    C_l,
+                    R_l,
+                    config.num_heads,
+                    rope_theta,
+                    attn_backend="xla",
+                )
+                recons_offset[l] = t_start
+
+        # Level 0 prefix_last[0]
+        R_0 = config.converter_prefix_lengths[0]
+        D_0 = config.decoder_hidden_sizes[0]
+        if N[1] == 0:
+            empty_p = (streams[1] if L == 1 else streams[1])[:, :0, :]
+            prefixes_last[0] = converter_forward(
+                params.converters[0], empty_p, R_0, D_0, num_chunks=1
+            )
+        elif L == 1:
+            prefixes_last[0] = converter_next_prefix(
+                params.converters[0], streams[1][:, N[1] - 1 : N[1], :], R_0, D_0
+            )
+        else:
+            idx1 = (N[1] - 1) - recons_offset[1]
+            prefixes_last[0] = converter_next_prefix(
+                params.converters[0], recons_slice[1][:, idx1 : idx1 + 1, :], R_0, D_0
+            )
 
     # Trailing dec_teacher0 ONLY for the partial trailing level-0 chunk
     C0 = config.chunk_sizes[0]
@@ -953,6 +1083,84 @@ def latent_reconstruction_loss(
         )
         losses.append(cos_loss + l2_weight * mse_loss)
     return jnp.sum(jnp.stack(losses))
+
+
+def normalized_latent_alignment_loss(
+    recons: tuple[jax.Array, ...],
+    streams: tuple[jax.Array, ...],
+    *,
+    stop_grad_target: bool = True,
+    eps: float = 1e-6,
+) -> tuple[jax.Array, dict[str, jax.Array]]:
+    """Scale-invariant auxiliary alignment loss matching predictive ``recons[l]`` to ``streams[l]``.
+
+    Returns ``(total_loss, metrics_dict)`` where ``total_loss`` averages equally
+    across cosine distance and relative MSE per latent level (``l = 1 .. L - 1``),
+    and ``metrics_dict`` logs similarity, relative MSE, RMS norms, and per-dim stds.
+    """
+    z = jnp.zeros((), dtype=jnp.float32)
+    empty_metrics = {
+        "cos_sim": z,
+        "cos_loss": z,
+        "rel_mse": z,
+        "recons_rms": z,
+        "streams_rms": z,
+        "recons_dim_std": z,
+        "streams_dim_std": z,
+    }
+    if len(recons) <= 1:
+        return z, empty_metrics
+
+    losses = []
+    cos_sims = []
+    cos_losses = []
+    rel_mses = []
+    recons_rms_list = []
+    streams_rms_list = []
+    recons_std_list = []
+    streams_std_list = []
+
+    for l in range(1, len(recons)):
+        x = streams[l]
+        xh = recons[l]
+        n = min(x.shape[1], xh.shape[1])
+        if n == 0:
+            continue
+        x_slice = x[:, :n, :]
+        tgt = jax.lax.stop_gradient(x_slice) if stop_grad_target else x_slice
+        tgt_f32 = tgt.astype(jnp.float32)
+        xh_f32 = xh[:, :n, :].astype(jnp.float32)
+
+        cos_loss = jnp.mean(cosine_distance(xh_f32, tgt_f32))
+        cos_sim = 1.0 - cos_loss
+        rel_mse = jnp.mean((xh_f32 - tgt_f32) ** 2) / (jnp.mean(tgt_f32**2) + eps)
+        level_loss = 0.5 * cos_loss + 0.5 * rel_mse
+
+        losses.append(level_loss)
+        cos_sims.append(cos_sim)
+        cos_losses.append(cos_loss)
+        rel_mses.append(rel_mse)
+        recons_rms_list.append(jnp.sqrt(jnp.mean(xh_f32**2)))
+        streams_rms_list.append(jnp.sqrt(jnp.mean(tgt_f32**2)))
+        recons_std_list.append(
+            jnp.mean(jnp.std(xh_f32.reshape(-1, xh_f32.shape[-1]), axis=0))
+        )
+        streams_std_list.append(
+            jnp.mean(jnp.std(tgt_f32.reshape(-1, tgt_f32.shape[-1]), axis=0))
+        )
+
+    if not losses:
+        return z, empty_metrics
+
+    return jnp.sum(jnp.stack(losses)), {
+        "cos_sim": jnp.mean(jnp.stack(cos_sims)),
+        "cos_loss": jnp.mean(jnp.stack(cos_losses)),
+        "rel_mse": jnp.mean(jnp.stack(rel_mses)),
+        "recons_rms": jnp.mean(jnp.stack(recons_rms_list)),
+        "streams_rms": jnp.mean(jnp.stack(streams_rms_list)),
+        "recons_dim_std": jnp.mean(jnp.stack(recons_std_list)),
+        "streams_dim_std": jnp.mean(jnp.stack(streams_std_list)),
+    }
 
 
 def _free_run_latent_chunks_train(
@@ -1061,31 +1269,55 @@ def photon_forward_recgen_train(
         )
         streams.append(h)
 
-    def _free_run_upper(top_parent: jax.Array) -> list[jax.Array]:
+    use_predictive = config.converter_alignment == "predictive_parent"
+
+    def _free_run_upper(
+        top_parent: jax.Array,
+    ) -> tuple[list[jax.Array], list[jax.Array]]:
         recons_up: list[jax.Array] = [jnp.zeros((B, 0, 1), dtype=x0.dtype)] * L
+        pred_up: list[jax.Array] = [jnp.zeros((B, 0, 1), dtype=x0.dtype)] * L
         parent = top_parent
         for l in reversed(range(1, L)):
             N_l = streams[l].shape[1]
             c = config.chunk_sizes[l]
-            num_chunks = (N_l + c - 1) // c
-            if num_chunks == 0:
-                recons_up[l] = jnp.zeros_like(streams[l])
-            else:
-                prefix = converter_forward(
+            if use_predictive:
+                pred_len = N_l + 1
+                num_chunks = N_l // c + 1
+                conv_fn = converter_forward if l == L - 1 else converter_forward_aligned
+                prefix = conv_fn(
                     params.converters[l],
                     parent,
                     config.converter_prefix_lengths[l],
                     config.decoder_hidden_sizes[l],
                     num_chunks=num_chunks,
                 )
-                recons_up[l] = _free_run_latent_chunks_train(
-                    params, config, l, prefix, N_l
+                pred_l = _free_run_latent_chunks_train(
+                    params, config, l, prefix, pred_len
                 )
-            parent = recons_up[l]
-        return recons_up
+                pred_up[l] = pred_l
+                recons_up[l] = pred_l[:, :N_l, :]
+                parent = pred_l
+            else:
+                num_chunks = (N_l + c - 1) // c
+                if num_chunks == 0:
+                    recons_up[l] = jnp.zeros_like(streams[l])
+                else:
+                    prefix = converter_forward(
+                        params.converters[l],
+                        parent,
+                        config.converter_prefix_lengths[l],
+                        config.decoder_hidden_sizes[l],
+                        num_chunks=num_chunks,
+                    )
+                    recons_up[l] = _free_run_latent_chunks_train(
+                        params, config, l, prefix, N_l
+                    )
+                pred_up[l] = recons_up[l]
+                parent = recons_up[l]
+        return recons_up, pred_up
 
     # Pass 1: free-run D^(L-1..1) from teacher top encoder stream
-    recons_p1 = _free_run_upper(streams[L])
+    recons_p1, _ = _free_run_upper(streams[L])
     rec_loss_p1 = latent_reconstruction_loss(
         tuple(recons_p1),
         tuple(streams),
@@ -1125,7 +1357,7 @@ def photon_forward_recgen_train(
         enc_in,
         attn_backend=attn_backend,
     )
-    recons_p2 = _free_run_upper(streams_rec_L)
+    recons_p2, pred_p2 = _free_run_upper(streams_rec_L)
     rec_loss_p2 = latent_reconstruction_loss(
         tuple(recons_p2),
         tuple(streams),
@@ -1134,11 +1366,12 @@ def photon_forward_recgen_train(
     )
     latent_rec_loss = 0.5 * (rec_loss_p1 + rec_loss_p2)
 
-    # Level 0 local token decoder conditioned on RecGen rollout recons_p2[1]
+    # Level 0 local token decoder conditioned on RecGen rollout
     dec_teacher0 = dec_token_states(params, input_ids, x0)
     c0 = config.chunk_sizes[0]
-    token_parent = recons_p2[1]
-    prefix_0 = converter_forward(
+    token_parent = pred_p2[1] if use_predictive else recons_p2[1]
+    conv_0_fn = converter_forward_aligned if use_predictive else converter_forward
+    prefix_0 = conv_0_fn(
         params.converters[0],
         token_parent,
         config.converter_prefix_lengths[0],
@@ -1173,7 +1406,7 @@ def photon_forward_recgen_train(
             params.decoders[0],
             converter_next_prefix(
                 params.converters[0],
-                token_parent,
+                token_parent[:, -1:, :],
                 config.converter_prefix_lengths[0],
                 config.decoder_hidden_sizes[0],
             ),
@@ -1205,3 +1438,165 @@ def photon_forward_recgen_train(
         reconstructions=tuple(recons_p2),
     )
     return out, latent_rec_loss
+
+
+def apply_latent_feedback(
+    params: PhotonParams,
+    config: PhotonConfig,
+    r1_block: jax.Array,
+    attn_backend: str = "auto",
+) -> jax.Array:
+    """Refine a block of D^(1) latents [B, C_1, D_1] via causal latent_feedback_blocks."""
+    if params.latent_feedback_blocks is None:
+        return r1_block
+    rope_theta = config.rope_theta if config.block_type == "llama" else None
+    h = r1_block
+    for blk in params.latent_feedback_blocks:
+        h = causal_block(
+            blk,
+            h,
+            config.num_heads,
+            rope_theta,
+            attn_backend=attn_backend,
+        )
+    return h
+
+
+def photon_forward_block_feedback(
+    params: PhotonParams,
+    config: PhotonConfig,
+    input_ids: jax.Array | None = None,
+    *,
+    inputs_embeds: jax.Array | None = None,
+    attn_backend: str = "auto",
+) -> PhotonOutput:
+    """Exact deployed block-local actual-token feedback recurrence (L=2, predictive_parent).
+
+    Inside each C_0 * C_1 block, chunk latents r1 are free-run in parallel from the
+    preceding completed blocks' summaries. Completed blocks are re-encoded via
+    block-local F^(1) (RoPE 0..C_1-1 per block) and F^(2) before generating the next block.
+    """
+    if (input_ids is None) == (inputs_embeds is None):
+        raise ValueError("specify exactly one of input_ids or inputs_embeds")
+    if inputs_embeds is not None and config.needs_decoder_embedder:
+        raise ValueError(
+            "inputs_embeds-only forward is unavailable for asymmetric PHOTON configs"
+        )
+    if config.num_levels != 2 or config.converter_alignment != "predictive_parent":
+        raise ValueError(
+            "photon_forward_block_feedback requires num_levels == 2 and "
+            "converter_alignment == 'predictive_parent'"
+        )
+
+    rope_theta = config.rope_theta if config.block_type == "llama" else None
+    x0 = (
+        embed_tokens(params, input_ids)
+        if inputs_embeds is None
+        else embed_from_embeds(params, inputs_embeds)
+    )
+    B, T, D0_enc = x0.shape
+    C0, C1 = config.chunk_sizes
+    meta = C0 * C1
+    M = T // meta
+    D1 = config.encoder_hidden_sizes[1]
+    D2 = config.encoder_hidden_sizes[2]
+
+    if M > 0:
+        x0_blocks = x0[:, : M * meta, :].reshape(B * M, meta, D0_enc)
+        h1_blk = encoder_level_forward(
+            params.encoder_levels[0],
+            config,
+            0,
+            x0_blocks,
+            kv_cache=None,
+            attn_backend=attn_backend,
+        )
+        h1_blocks = h1_blk.reshape(B, M * C1, D1)
+        s2 = encoder_level_forward(
+            params.encoder_levels[1],
+            config,
+            1,
+            h1_blocks,
+            kv_cache=None,
+            attn_backend=attn_backend,
+        )
+    else:
+        h1_blocks = jnp.zeros((B, 0, D1), dtype=x0.dtype)
+        s2 = jnp.zeros((B, 0, D2), dtype=x0.dtype)
+
+    total_meta = M + 1
+    prefix_1 = converter_forward(
+        params.converters[1],
+        s2,
+        config.converter_prefix_lengths[1],
+        config.decoder_hidden_sizes[1],
+        num_chunks=total_meta,
+    )
+    r1_all = _free_run_latent_chunks_train(
+        params, config, 1, prefix_1, target_len=total_meta * C1
+    )
+
+    R0 = config.converter_prefix_lengths[0]
+    D0_dec = config.decoder_hidden_sizes[0]
+    num_chunks_0 = (T + C0 - 1) // C0
+    prefix_0 = converter_forward_aligned(
+        params.converters[0],
+        r1_all,
+        R0,
+        D0_dec,
+        num_chunks=num_chunks_0,
+    )
+
+    dec_teacher0 = dec_token_states(params, input_ids, x0)
+    recons_0 = local_decoder_forward(
+        params.decoders[0],
+        dec_teacher0,
+        prefix_0,
+        C0,
+        R0,
+        config.num_heads,
+        rope_theta,
+        attn_backend=attn_backend,
+    )
+
+    k = T % C0
+    if k > 0:
+        next_state = local_decoder_predict_next(
+            params.decoders[0],
+            prefix_0[:, -1:, :, :],
+            dec_teacher0[:, T - k :, :],
+            R0,
+            config.num_heads,
+            rope_theta,
+            attn_backend=attn_backend,
+        )
+    else:
+        g0 = T // C0
+        next_pref_0 = converter_next_prefix(
+            params.converters[0],
+            r1_all[:, g0 : g0 + 1, :],
+            R0,
+            D0_dec,
+        )
+        next_state = local_decoder_predict_next(
+            params.decoders[0],
+            next_pref_0,
+            dec_teacher0[:, T:, :],
+            R0,
+            config.num_heads,
+            rope_theta,
+            attn_backend=attn_backend,
+        )
+
+    hf_states = jnp.concatenate([recons_0[:, 1:, :], next_state], axis=1)
+    logits = apply_lm_head(params, hf_states)
+    zero = jnp.zeros((), dtype=jnp.float32)
+    return PhotonOutput(
+        logits=logits,
+        last_hidden_state=recons_0,
+        next_state=next_state,
+        recursive_loss=zero,
+        rec_losses=(zero, zero),
+        encoder_streams=(x0, h1_blocks, s2),
+        reconstructions=(recons_0, r1_all[:, : M * C1, :]),
+    )

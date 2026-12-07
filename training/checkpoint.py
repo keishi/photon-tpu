@@ -66,6 +66,50 @@ def save_checkpoint(
     return ckpt_dir
 
 
+def save_inference_checkpoint(
+    out_dir: Path,
+    *,
+    params: Any,
+    variant: str,
+    config: Any,
+    step: int,
+    tokens_seen: int,
+    param_dtype: str = "bfloat16_u16",
+    extra_meta: dict | None = None,
+) -> Path:
+    """Save a compact weights-only checkpoint (`bfloat16_u16` bit-exact or `float32`)."""
+    if param_dtype not in ("bfloat16_u16", "float32"):
+        raise ValueError(f"unsupported param_dtype {param_dtype!r}")
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    p_leaves = jax.tree_util.tree_leaves(params)
+    arrays: dict[str, np.ndarray] = {}
+    for i, leaf in enumerate(p_leaves):
+        if param_dtype == "bfloat16_u16":
+            bf16_u16 = jnp.asarray(leaf, dtype=jnp.bfloat16).view(jnp.uint16)
+            arrays[f"arr_{i}"] = np.asarray(bf16_u16, dtype=np.uint16)
+        else:
+            arrays[f"arr_{i}"] = np.asarray(leaf, dtype=np.float32)
+
+    tmp_npz = out_dir / ".tmp_params.npz"
+    np.savez(tmp_npz, **arrays)
+    tmp_npz.replace(out_dir / "params.npz")
+
+    meta = {
+        "variant": variant,
+        "step": int(step),
+        "tokens_seen": int(tokens_seen),
+        "param_dtype": param_dtype,
+        "config": asdict(config),
+        "extra": extra_meta or {},
+    }
+    tmp_meta = out_dir / ".tmp_meta.json"
+    tmp_meta.write_text(json.dumps(meta, indent=2))
+    tmp_meta.replace(out_dir / "meta.json")
+    return out_dir
+
+
 def find_latest_checkpoint(run_dir: Path) -> Path | None:
     ckpt_root = Path(run_dir) / "checkpoints"
     if not ckpt_root.exists():
@@ -89,6 +133,7 @@ def load_checkpoint(
     meta = json.loads((ckpt_path / "meta.json").read_text())
 
     p_tpl, p_def = jax.tree_util.tree_flatten(template_params)
+    param_dtype = meta.get("param_dtype", "float32")
     with np.load(ckpt_path / "params.npz") as pf:
         if len(pf.files) != len(p_tpl):
             raise ValueError(
@@ -101,7 +146,11 @@ def load_checkpoint(
                 raise ValueError(
                     f"param leaf {i} shape mismatch: {arr.shape} vs {tpl.shape}"
                 )
-            p_loaded.append(jnp.asarray(arr, dtype=tpl.dtype))
+            if param_dtype == "bfloat16_u16":
+                val = jnp.asarray(arr, dtype=jnp.uint16).view(jnp.bfloat16).astype(tpl.dtype)
+            else:
+                val = jnp.asarray(arr, dtype=tpl.dtype)
+            p_loaded.append(val)
     params = jax.tree_util.tree_unflatten(p_def, p_loaded)
 
     opt_state = None

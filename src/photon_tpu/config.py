@@ -7,6 +7,8 @@ from dataclasses import dataclass
 
 CHUNKER_TYPES = ("concat", "pure_concat", "paper_concat", "mean", "attn_pool", "last_token")
 BLOCK_TYPES = ("llama", "prelnorm_gelu")
+CONVERTER_ALIGNMENTS = ("previous_parent", "predictive_parent")
+FEEDBACK_MODES = ("none", "block_token", "block_latent")
 
 
 @dataclass(frozen=True)
@@ -29,6 +31,8 @@ class PhotonConfig:
     chunker_types: tuple[str, ...] | None = None
     converter_prefix_lengths: tuple[int, ...] | None = None
     recursive_loss_weight: float = 0.0
+    converter_alignment: str = "previous_parent"
+    feedback_mode: str = "none"
     block_type: str = "llama"
     rope_theta: float = 10000.0
     num_heads: int = 8
@@ -145,6 +149,22 @@ class PhotonConfig:
                 raise ValueError("each converter prefix length must be >= 1")
         if self.recursive_loss_weight < 0:
             raise ValueError("recursive_loss_weight must be >= 0")
+        if self.converter_alignment not in CONVERTER_ALIGNMENTS:
+            raise ValueError(
+                f"unknown converter_alignment: {self.converter_alignment!r}; "
+                f"expected one of {CONVERTER_ALIGNMENTS}"
+            )
+        if self.feedback_mode not in FEEDBACK_MODES:
+            raise ValueError(
+                f"unknown feedback_mode: {self.feedback_mode!r}; "
+                f"expected one of {FEEDBACK_MODES}"
+            )
+        if self.feedback_mode != "none":
+            if self.num_levels != 2 or self.converter_alignment != "predictive_parent":
+                raise ValueError(
+                    f"feedback_mode={self.feedback_mode!r} requires num_levels == 2 "
+                    "and converter_alignment == 'predictive_parent'"
+                )
         if self.intermediate_size is not None and self.intermediate_size < 1:
             raise ValueError("intermediate_size must be >= 1 when given")
         if self.tie_word_embeddings and (

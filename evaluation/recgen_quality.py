@@ -150,6 +150,7 @@ def measure_autonomous_inference(
     warmup: int = 2,
     iters: int = 3,
     attn_backend: str = "auto",
+    parallel_chunks: bool = True,
 ) -> dict[str, float]:
     """Measure steady-state autonomous decode throughput and persistent KV/state memory."""
     ids = jax.random.randint(
@@ -209,7 +210,7 @@ def measure_autonomous_inference(
                 c,
                 prompt_len,
                 new_tokens,
-                parallel_chunks=True,
+                parallel_chunks=parallel_chunks,
                 rebuild_final_dec_kv=True,
             )
 
@@ -278,16 +279,33 @@ def evaluate_run(
     vocab_size = int(summary["vocab_size"])
     seq_len = int(summary["seq_len"])
 
-    cfg = build_model_config(variant, scale, vocab_size=vocab_size)
+    ckpt_path = find_latest_checkpoint(run_dir)
+    if ckpt_path is None:
+        raise FileNotFoundError(f"No checkpoint found under {run_dir / 'checkpoints'}")
+    converter_alignment = summary.get("converter_alignment")
+    if converter_alignment is None:
+        meta_path = ckpt_path / "meta.json"
+        if meta_path.exists():
+            converter_alignment = (
+                json.loads(meta_path.read_text())
+                .get("config", {})
+                .get("converter_alignment")
+            )
+    if converter_alignment is None:
+        converter_alignment = "previous_parent"
+
+    cfg = build_model_config(
+        variant,
+        scale,
+        vocab_size=vocab_size,
+        converter_alignment=converter_alignment,
+    )
     eval_dtype = jnp.bfloat16 if dtype == "bfloat16" else jnp.float32
     if variant == "vanilla":
         tpl = init_vanilla_params(jax.random.PRNGKey(0), cfg, dtype=eval_dtype)
     else:
         tpl = init_photon_params(jax.random.PRNGKey(0), cfg, dtype=eval_dtype)
 
-    ckpt_path = find_latest_checkpoint(run_dir)
-    if ckpt_path is None:
-        raise FileNotFoundError(f"No checkpoint found under {run_dir / 'checkpoints'}")
     params = load_checkpoint(ckpt_path, tpl)["params"]
 
     val_ds = TokenDataset(data_dir / "val.bin", seq_len=seq_len, seed=1338)
@@ -303,7 +321,7 @@ def evaluate_run(
     )
 
     rec_ppl = None
-    if variant != "vanilla":
+    if variant != "vanilla" and getattr(cfg, "num_levels", 1) >= 2:
         assert isinstance(cfg, PhotonConfig)
         rec_ppl = eval_recgen_conditioned_ppl(
             params,
@@ -343,6 +361,7 @@ def evaluate_run(
     report = {
         "variant": variant,
         "scale": scale,
+        "converter_alignment": getattr(cfg, "converter_alignment", None),
         "param_count": summary["param_count"],
         "tokens_seen": summary["tokens_seen"],
         "train_tok_s": summary["train_tok_s"],

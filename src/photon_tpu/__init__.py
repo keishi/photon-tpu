@@ -1,7 +1,7 @@
 """Native JAX/XLA implementation of Fujitsu PHOTON (arXiv:2512.20687) for TPU."""
 
 from .cache import HierarchicalCache, VanillaKVCache, memory_report
-from .config import PhotonConfig, VanillaConfig
+from .config import CONVERTER_ALIGNMENTS, FEEDBACK_MODES, PhotonConfig, VanillaConfig
 from .generate import (
     hierarchical_prefill,
     next_token_logits,
@@ -10,9 +10,12 @@ from .generate import (
 )
 from .model import (
     PhotonParams,
+    apply_latent_feedback,
     init_photon_params,
     latent_reconstruction_loss,
+    normalized_latent_alignment_loss,
     photon_forward,
+    photon_forward_block_feedback,
     photon_forward_recgen_train,
 )
 from .pricing import (
@@ -38,6 +41,8 @@ from .weights import (
 )
 
 __all__ = [
+    "CONVERTER_ALIGNMENTS",
+    "FEEDBACK_MODES",
     "HARDWARE_PROFILES",
     "HardwareProfile",
     "HierarchicalCache",
@@ -46,6 +51,7 @@ __all__ = [
     "VanillaConfig",
     "VanillaKVCache",
     "VanillaParams",
+    "apply_latent_feedback",
     "compute_efficiency_metrics",
     "count_params",
     "count_recgen_decode_params",
@@ -57,8 +63,10 @@ __all__ = [
     "make_data_parallel_mesh",
     "memory_report",
     "next_token_logits",
+    "normalized_latent_alignment_loss",
     "photon_decode",
     "photon_forward",
+    "photon_forward_block_feedback",
     "photon_forward_recgen_train",
     "photon_generate",
     "photon_params_from_torch",

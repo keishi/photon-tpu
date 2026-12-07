@@ -15,7 +15,9 @@ from .cache import (
 from .config import PhotonConfig
 from .model import (
     PhotonParams,
+    apply_latent_feedback,
     apply_lm_head,
+    converter_forward,
     converter_next_prefix,
     dec_token_states,
     embed_tokens,
@@ -112,6 +114,136 @@ def hierarchical_prefill(
     dtype = params.embed.tok.dtype
     max_total_tokens = T + max_new_tokens
 
+    if config.feedback_mode == "block_token" and mode == "recgen":
+        rope_theta = config.rope_theta if config.block_type == "llama" else None
+        C0, C1 = config.chunk_sizes
+        meta = C0 * C1
+        M = T // meta
+        rem_meta = T - M * meta
+        rem_c1 = rem_meta // C0
+        rem_c0 = rem_meta % C0
+        R0, R1 = config.converter_prefix_lengths
+        D0_enc = config.encoder_hidden_sizes[0]
+        D0_dec = config.decoder_hidden_sizes[0]
+        D1 = config.decoder_hidden_sizes[1]
+        D2 = config.encoder_hidden_sizes[2]
+
+        enc_kv_init = allocate_photon_enc_kv(B, config, max_total_tokens, "recgen", dtype)
+        x0 = embed_tokens(params, input_ids)
+        if M > 0:
+            x0_blocks = x0[:, : M * meta, :].reshape(B * M, meta, D0_enc)
+            h1_blk = encoder_level_forward(
+                params.encoder_levels[0], config, 0, x0_blocks, kv_cache=None, attn_backend=attn_backend
+            )
+            h1_blocks = h1_blk.reshape(B, M * C1, D1)
+            s2, new_enc_kv1 = encoder_level_forward(
+                params.encoder_levels[1],
+                config,
+                1,
+                h1_blocks,
+                kv_cache=enc_kv_init[1],
+                cache_pos=0,
+                prefill=True,
+                attn_backend=attn_backend,
+            )
+            pref_1 = converter_next_prefix(
+                params.converters[1], s2[:, M - 1 : M, :], R1, D1
+            )
+        else:
+            new_enc_kv1 = enc_kv_init[1]
+            pref_1 = converter_forward(
+                params.converters[1], jnp.zeros((B, 0, D2), dtype=dtype), R1, D1, num_chunks=1
+            )
+
+        dec_kv_blank = allocate_photon_dec_kv(B, config, dtype)
+        state1, kv1 = local_decoder_step(
+            params.decoders[1],
+            pref_1.reshape(B, R1, D1),
+            dec_kv_blank[1],
+            0,
+            config.num_heads,
+            rope_theta,
+            prefill=True,
+        )
+        states1 = [state1]
+        for j in range(1, rem_c1 + 1):
+            state1, kv1 = local_decoder_step(
+                params.decoders[1],
+                state1,
+                kv1,
+                R1 + j - 1,
+                config.num_heads,
+                rope_theta,
+                prefill=False,
+            )
+            states1.append(state1)
+        dec_last_1 = states1[rem_c1]
+        dec_pos_1 = jnp.asarray(R1 + rem_c1, dtype=jnp.int32)
+        pending_1 = jnp.zeros((B, C1, D1), dtype=dtype)
+        if rem_c1 > 0:
+            pending_1 = pending_1.at[:, :rem_c1, :].set(
+                jnp.concatenate(states1[:rem_c1], axis=1)
+            )
+
+        pref_0 = converter_next_prefix(params.converters[0], dec_last_1, R0, D0_dec)
+        dec_last_0, kv0 = local_decoder_step(
+            params.decoders[0],
+            pref_0.reshape(B, R0, D0_dec),
+            dec_kv_blank[0],
+            0,
+            config.num_heads,
+            rope_theta,
+            prefill=True,
+        )
+        pending_0 = jnp.zeros((B, C0, D0_enc), dtype=dtype)
+        pending_dec0 = (
+            jnp.zeros((B, C0, D0_dec), dtype=dtype)
+            if config.needs_decoder_embedder
+            else None
+        )
+        if rem_c0 > 0:
+            x0_tail = x0[:, T - rem_c0 : T, :]
+            pending_0 = pending_0.at[:, :rem_c0, :].set(x0_tail)
+            dec_tail = dec_token_states(params, input_ids[:, T - rem_c0 : T], x0_tail)
+            if pending_dec0 is not None:
+                pending_dec0 = pending_dec0.at[:, :rem_c0, :].set(dec_tail)
+            dec_last_0, kv0 = local_decoder_step(
+                params.decoders[0],
+                dec_tail,
+                kv0,
+                R0,
+                config.num_heads,
+                rope_theta,
+                prefill=False,
+            )
+
+        pending_block = jnp.zeros((B, meta, D0_enc), dtype=dtype)
+        if rem_meta > 0:
+            pending_block = pending_block.at[:, :rem_meta, :].set(x0[:, M * meta : T, :])
+
+        return HierarchicalCache(
+            mode=mode,
+            chunk_sizes=config.chunk_sizes,
+            enc_kv=(None, new_enc_kv1),
+            enc_pos=(jnp.zeros((), dtype=jnp.int32), jnp.asarray(M, dtype=jnp.int32)),
+            prefixes=(pref_0, pref_1),
+            pending=(pending_0, pending_1),
+            pending_len=(
+                jnp.asarray(rem_c0, dtype=jnp.int32),
+                jnp.asarray(rem_c1, dtype=jnp.int32),
+            ),
+            dec_kv=(kv0, kv1),
+            dec_pos=(jnp.asarray(R0 + rem_c0, dtype=jnp.int32), dec_pos_1),
+            dec_last=(dec_last_0, dec_last_1),
+            stream_len=(
+                jnp.asarray(T, dtype=jnp.int32),
+                jnp.asarray(T // C0, dtype=jnp.int32),
+                jnp.asarray(M, dtype=jnp.int32),
+            ),
+            pending_dec0=pending_dec0,
+            pending_block=pending_block,
+        )
+
     enc_kv_init = allocate_photon_enc_kv(B, config, max_total_tokens, mode, dtype)
     streams, dec_teacher0_tail, prefixes_last, enc_kv_filled = photon_prefill_core(
         params, config, input_ids, enc_kv_init, attn_backend=attn_backend
@@ -203,6 +335,10 @@ def _advance_step(
     dec_last = list(cache.dec_last)
     stream_len = list(cache.stream_len)
     pending_dec0 = cache.pending_dec0
+    pending_block = cache.pending_block
+    if pending_block is not None:
+        blk_slot = pending_len[1] * config.chunk_sizes[0] + pending_len[0]
+        pending_block = jax.lax.dynamic_update_slice(pending_block, emb, (0, blk_slot, 0))
 
     # Push token embedding into pending[0]
     pending[0] = jax.lax.dynamic_update_slice(pending[0], emb, (0, pending_len[0], 0))
@@ -237,55 +373,33 @@ def _advance_step(
     )
 
     # Cascade across levels 0 .. L-1 (statically unrolled over L)
-    for c in range(L):
-        C_c = config.chunk_sizes[c]
-        R_c = config.converter_prefix_lengths[c]
-        D_dec_c = config.decoder_hidden_sizes[c]
-        zero_dec_kv_c = allocate_photon_dec_kv(B, config, dtype)[c]
+    if config.converter_alignment != "predictive_parent":
+        for c in range(L):
+            C_c = config.chunk_sizes[c]
+            R_c = config.converter_prefix_lengths[c]
+            D_dec_c = config.decoder_hidden_sizes[c]
+            zero_dec_kv_c = allocate_photon_dec_kv(B, config, dtype)[c]
 
-        def _cascade_level(state):
-            (
-                p_c,
-                plen_c,
-                pref_c,
-                ekv_c,
-                epos_c,
-                dkv_c,
-                dpos_c,
-                dlast_c,
-                slen_next,
-                p_next,
-                plen_next,
-                dkv_next,
-                dpos_next,
-                dlast_next,
-            ) = state
-
-            if cache.mode == "hiergen_teacher_forced":
-                x_new, new_ekv_c = encoder_level_forward(
-                    params.encoder_levels[c],
-                    config,
-                    c,
+            def _cascade_level(state):
+                (
                     p_c,
-                    kv_cache=ekv_c,
-                    cache_pos=epos_c,
-                    prefill=False,
-                )
-                new_epos_c = epos_c + 1
-                if c + 1 < L:
-                    parent = dlast_next
-                    push = x_new
-                else:
-                    parent = x_new
-                    push = None
-            else:  # recgen
-                if c + 1 < L:
-                    parent = dlast_next
-                    push = parent
-                    new_ekv_c = ekv_c
-                    new_epos_c = epos_c
-                else:
-                    parent, new_ekv_c = encoder_level_forward(
+                    plen_c,
+                    pref_c,
+                    ekv_c,
+                    epos_c,
+                    dkv_c,
+                    dpos_c,
+                    dlast_c,
+                    slen_next,
+                    p_next,
+                    plen_next,
+                    dkv_next,
+                    dpos_next,
+                    dlast_next,
+                ) = state
+
+                if cache.mode == "hiergen_teacher_forced":
+                    x_new, new_ekv_c = encoder_level_forward(
                         params.encoder_levels[c],
                         config,
                         c,
@@ -295,128 +409,346 @@ def _advance_step(
                         prefill=False,
                     )
                     new_epos_c = epos_c + 1
-                    push = None
+                    if c + 1 < L:
+                        parent = dlast_next
+                        push = x_new
+                    else:
+                        parent = x_new
+                        push = None
+                else:  # recgen
+                    if c + 1 < L:
+                        parent = dlast_next
+                        push = parent
+                        new_ekv_c = ekv_c
+                        new_epos_c = epos_c
+                    else:
+                        parent, new_ekv_c = encoder_level_forward(
+                            params.encoder_levels[c],
+                            config,
+                            c,
+                            p_c,
+                            kv_cache=ekv_c,
+                            cache_pos=epos_c,
+                            prefill=False,
+                        )
+                        new_epos_c = epos_c + 1
+                        push = None
 
-            new_pref_c = converter_next_prefix(
-                params.converters[c], parent, R_c, D_dec_c
-            )
-            new_p_c = jnp.zeros_like(p_c)
-            new_plen_c = jnp.zeros((), dtype=jnp.int32)
-            new_dlast_c, new_dkv_c = local_decoder_step(
-                params.decoders[c],
-                new_pref_c.reshape(B, R_c, D_dec_c),
-                zero_dec_kv_c,
-                0,
-                config.num_heads,
-                rope_theta,
-                prefill=True,
-            )
-            new_dpos_c = jnp.asarray(R_c, dtype=jnp.int32)
-            new_slen_next = slen_next + 1
-
-            if c + 1 < L:
-                new_p_next = jax.lax.dynamic_update_slice(
-                    p_next, push, (0, plen_next, 0)
+                new_pref_c = converter_next_prefix(
+                    params.converters[c], parent, R_c, D_dec_c
                 )
-                new_plen_next = plen_next + 1
-                C_next = config.chunk_sizes[c + 1]
+                new_p_c = jnp.zeros_like(p_c)
+                new_plen_c = jnp.zeros((), dtype=jnp.int32)
+                new_dlast_c, new_dkv_c = local_decoder_step(
+                    params.decoders[c],
+                    new_pref_c.reshape(B, R_c, D_dec_c),
+                    zero_dec_kv_c,
+                    0,
+                    config.num_heads,
+                    rope_theta,
+                    prefill=True,
+                )
+                new_dpos_c = jnp.asarray(R_c, dtype=jnp.int32)
+                new_slen_next = slen_next + 1
 
-                def _step_next(next_args):
-                    n_dkv, n_dpos, n_dlast = next_args
-                    n_last, n_kv = local_decoder_step(
-                        params.decoders[c + 1],
-                        push,
-                        n_dkv,
-                        n_dpos,
+                if c + 1 < L:
+                    new_p_next = jax.lax.dynamic_update_slice(
+                        p_next, push, (0, plen_next, 0)
+                    )
+                    new_plen_next = plen_next + 1
+                    C_next = config.chunk_sizes[c + 1]
+
+                    def _step_next(next_args):
+                        n_dkv, n_dpos, n_dlast = next_args
+                        n_last, n_kv = local_decoder_step(
+                            params.decoders[c + 1],
+                            push,
+                            n_dkv,
+                            n_dpos,
+                            config.num_heads,
+                            rope_theta,
+                            prefill=False,
+                        )
+                        return n_kv, n_dpos + 1, n_last
+
+                    new_dkv_next, new_dpos_next, new_dlast_next = jax.lax.cond(
+                        new_plen_next < C_next,
+                        _step_next,
+                        lambda next_args: next_args,
+                        (dkv_next, dpos_next, dlast_next),
+                    )
+                else:
+                    new_p_next = p_next
+                    new_plen_next = plen_next
+                    new_dkv_next = dkv_next
+                    new_dpos_next = dpos_next
+                    new_dlast_next = dlast_next
+
+                return (
+                    new_p_c,
+                    new_plen_c,
+                    new_pref_c,
+                    new_ekv_c,
+                    new_epos_c,
+                    new_dkv_c,
+                    new_dpos_c,
+                    new_dlast_c,
+                    new_slen_next,
+                    new_p_next,
+                    new_plen_next,
+                    new_dkv_next,
+                    new_dpos_next,
+                    new_dlast_next,
+                )
+
+            # Dummy next-level values when c == L - 1 so cond signature stays uniform
+            has_next = c + 1 < L
+            next_p = pending[c + 1] if has_next else jnp.zeros((1,), dtype=dtype)
+            next_plen = pending_len[c + 1] if has_next else jnp.zeros((), dtype=jnp.int32)
+            next_dkv = dec_kv[c + 1] if has_next else None
+            next_dpos = dec_pos[c + 1] if has_next else jnp.zeros((), dtype=jnp.int32)
+            next_dlast = dec_last[c + 1] if has_next else jnp.zeros((1,), dtype=dtype)
+
+            init_state = (
+                pending[c],
+                pending_len[c],
+                prefixes[c],
+                enc_kv[c],
+                enc_pos[c],
+                dec_kv[c],
+                dec_pos[c],
+                dec_last[c],
+                stream_len[c + 1],
+                next_p,
+                next_plen,
+                next_dkv,
+                next_dpos,
+                next_dlast,
+            )
+            out_state = jax.lax.cond(
+                pending_len[c] == C_c,
+                _cascade_level,
+                lambda s: s,
+                init_state,
+            )
+            (
+                pending[c],
+                pending_len[c],
+                prefixes[c],
+                enc_kv[c],
+                enc_pos[c],
+                dec_kv[c],
+                dec_pos[c],
+                dec_last[c],
+                stream_len[c + 1],
+                next_p_out,
+                next_plen_out,
+                next_dkv_out,
+                next_dpos_out,
+                next_dlast_out,
+            ) = out_state
+
+            if has_next:
+                pending[c + 1] = next_p_out
+                pending_len[c + 1] = next_plen_out
+                dec_kv[c + 1] = next_dkv_out
+                dec_pos[c + 1] = next_dpos_out
+                dec_last[c + 1] = next_dlast_out
+    else:
+        # Two-pass cascade for predictive_parent:
+        # Pass 1 (bottom-up): update encoders / push completed chunks into pending[c + 1]
+        level_full: list[jax.Array] = []
+        pushed_items: list[jax.Array | None] = [None] * L
+        top_parent_out = jnp.zeros(
+            (B, 1, config.encoder_hidden_sizes[L]), dtype=dtype
+        )
+
+        for c in range(L):
+            C_c = config.chunk_sizes[c]
+            is_full = pending_len[c] == C_c
+            level_full.append(is_full)
+            if c + 1 < L:
+                def _push_lower(state, _c=c):
+                    p_c, plen_c, ekv_c, epos_c, slen_next, p_next, plen_next, dlast_next = state
+                    if cache.mode == "hiergen_teacher_forced":
+                        push_val, new_ekv = encoder_level_forward(
+                            params.encoder_levels[_c],
+                            config,
+                            _c,
+                            p_c,
+                            kv_cache=ekv_c,
+                            cache_pos=epos_c,
+                            prefill=False,
+                        )
+                        new_epos = epos_c + 1
+                    else:
+                        push_val = dlast_next
+                        new_ekv = ekv_c
+                        new_epos = epos_c
+                    new_p_next = jax.lax.dynamic_update_slice(
+                        p_next, push_val, (0, plen_next, 0)
+                    )
+                    return (
+                        jnp.zeros_like(p_c),
+                        jnp.zeros((), dtype=jnp.int32),
+                        new_ekv,
+                        new_epos,
+                        slen_next + 1,
+                        new_p_next,
+                        plen_next + 1,
+                        push_val,
+                    )
+
+                def _noop_lower(state):
+                    p_c, plen_c, ekv_c, epos_c, slen_next, p_next, plen_next, dlast_next = state
+                    return (
+                        p_c,
+                        plen_c,
+                        ekv_c,
+                        epos_c,
+                        slen_next,
+                        p_next,
+                        plen_next,
+                        jnp.zeros_like(dlast_next),
+                    )
+
+                (
+                    pending[c],
+                    pending_len[c],
+                    enc_kv[c],
+                    enc_pos[c],
+                    stream_len[c + 1],
+                    pending[c + 1],
+                    pending_len[c + 1],
+                    pushed_val,
+                ) = jax.lax.cond(
+                    is_full,
+                    _push_lower,
+                    _noop_lower,
+                    (
+                        pending[c],
+                        pending_len[c],
+                        enc_kv[c],
+                        enc_pos[c],
+                        stream_len[c + 1],
+                        pending[c + 1],
+                        pending_len[c + 1],
+                        dec_last[c + 1],
+                    ),
+                )
+                pushed_items[c + 1] = pushed_val
+            else:
+                has_blk = pending_block is not None
+                p_blk_arg = pending_block if has_blk else jnp.zeros((1,), dtype=dtype)
+
+                def _push_top(state, _c=c):
+                    p_c, plen_c, ekv_c, epos_c, slen_next, _, p_blk = state
+                    if config.feedback_mode == "block_token" and cache.mode == "recgen":
+                        assert has_blk
+                        enc_in = encoder_level_forward(
+                            params.encoder_levels[0], config, 0, p_blk, kv_cache=None
+                        )
+                        new_p_blk = jnp.zeros_like(p_blk)
+                    elif config.feedback_mode == "block_latent" and cache.mode == "recgen":
+                        enc_in = apply_latent_feedback(params, config, p_c)
+                        new_p_blk = p_blk
+                    else:
+                        enc_in = p_c
+                        new_p_blk = p_blk
+                    top_out, new_ekv = encoder_level_forward(
+                        params.encoder_levels[_c],
+                        config,
+                        _c,
+                        enc_in,
+                        kv_cache=ekv_c,
+                        cache_pos=epos_c,
+                        prefill=False,
+                    )
+                    return (
+                        jnp.zeros_like(p_c),
+                        jnp.zeros((), dtype=jnp.int32),
+                        new_ekv,
+                        epos_c + 1,
+                        slen_next + 1,
+                        top_out,
+                        new_p_blk,
+                    )
+
+                (
+                    pending[c],
+                    pending_len[c],
+                    enc_kv[c],
+                    enc_pos[c],
+                    stream_len[c + 1],
+                    top_parent_out,
+                    p_blk_out,
+                ) = jax.lax.cond(
+                    is_full,
+                    _push_top,
+                    lambda s: s,
+                    (
+                        pending[c],
+                        pending_len[c],
+                        enc_kv[c],
+                        enc_pos[c],
+                        stream_len[c + 1],
+                        top_parent_out,
+                        p_blk_arg,
+                    ),
+                )
+                if has_blk:
+                    pending_block = p_blk_out
+
+        # Pass 2 (top-down): reset full decoders with updated predictive parent or step pushed latent
+        for c in reversed(range(L)):
+            R_c = config.converter_prefix_lengths[c]
+            D_dec_c = config.decoder_hidden_sizes[c]
+            zero_dec_kv_c = allocate_photon_dec_kv(B, config, dtype)[c]
+            parent_src = top_parent_out if c == L - 1 else dec_last[c + 1]
+
+            def _reset_dec(state, _c=c, _R=R_c, _D=D_dec_c, _z=zero_dec_kv_c, _ps=parent_src):
+                _, _, _, _ = state
+                new_pref = converter_next_prefix(params.converters[_c], _ps, _R, _D)
+                new_last, new_kv = local_decoder_step(
+                    params.decoders[_c],
+                    new_pref.reshape(B, _R, _D),
+                    _z,
+                    0,
+                    config.num_heads,
+                    rope_theta,
+                    prefill=True,
+                )
+                return new_pref, new_kv, jnp.asarray(_R, dtype=jnp.int32), new_last
+
+            dec_state = (prefixes[c], dec_kv[c], dec_pos[c], dec_last[c])
+            if c == 0:
+                prefixes[c], dec_kv[c], dec_pos[c], dec_last[c] = jax.lax.cond(
+                    level_full[c], _reset_dec, lambda s: s, dec_state
+                )
+            else:
+                pushed_c = pushed_items[c]
+
+                def _step_dec(state, _c=c, _item=pushed_c):
+                    pref_c, dkv_c, dpos_c, _ = state
+                    new_last, new_kv = local_decoder_step(
+                        params.decoders[_c],
+                        _item,
+                        dkv_c,
+                        dpos_c,
                         config.num_heads,
                         rope_theta,
                         prefill=False,
                     )
-                    return n_kv, n_dpos + 1, n_last
+                    return pref_c, new_kv, dpos_c + 1, new_last
 
-                new_dkv_next, new_dpos_next, new_dlast_next = jax.lax.cond(
-                    new_plen_next < C_next,
-                    _step_next,
-                    lambda next_args: next_args,
-                    (dkv_next, dpos_next, dlast_next),
+                prefixes[c], dec_kv[c], dec_pos[c], dec_last[c] = jax.lax.cond(
+                    level_full[c],
+                    _reset_dec,
+                    lambda s, _f=level_full[c - 1], _st=_step_dec: jax.lax.cond(
+                        _f, _st, lambda x: x, s
+                    ),
+                    dec_state,
                 )
-            else:
-                new_p_next = p_next
-                new_plen_next = plen_next
-                new_dkv_next = dkv_next
-                new_dpos_next = dpos_next
-                new_dlast_next = dlast_next
-
-            return (
-                new_p_c,
-                new_plen_c,
-                new_pref_c,
-                new_ekv_c,
-                new_epos_c,
-                new_dkv_c,
-                new_dpos_c,
-                new_dlast_c,
-                new_slen_next,
-                new_p_next,
-                new_plen_next,
-                new_dkv_next,
-                new_dpos_next,
-                new_dlast_next,
-            )
-
-        # Dummy next-level values when c == L - 1 so cond signature stays uniform
-        has_next = c + 1 < L
-        next_p = pending[c + 1] if has_next else jnp.zeros((1,), dtype=dtype)
-        next_plen = pending_len[c + 1] if has_next else jnp.zeros((), dtype=jnp.int32)
-        next_dkv = dec_kv[c + 1] if has_next else None
-        next_dpos = dec_pos[c + 1] if has_next else jnp.zeros((), dtype=jnp.int32)
-        next_dlast = dec_last[c + 1] if has_next else jnp.zeros((1,), dtype=dtype)
-
-        init_state = (
-            pending[c],
-            pending_len[c],
-            prefixes[c],
-            enc_kv[c],
-            enc_pos[c],
-            dec_kv[c],
-            dec_pos[c],
-            dec_last[c],
-            stream_len[c + 1],
-            next_p,
-            next_plen,
-            next_dkv,
-            next_dpos,
-            next_dlast,
-        )
-        out_state = jax.lax.cond(
-            pending_len[c] == C_c,
-            _cascade_level,
-            lambda s: s,
-            init_state,
-        )
-        (
-            pending[c],
-            pending_len[c],
-            prefixes[c],
-            enc_kv[c],
-            enc_pos[c],
-            dec_kv[c],
-            dec_pos[c],
-            dec_last[c],
-            stream_len[c + 1],
-            next_p_out,
-            next_plen_out,
-            next_dkv_out,
-            next_dpos_out,
-            next_dlast_out,
-        ) = out_state
-
-        if has_next:
-            pending[c + 1] = next_p_out
-            pending_len[c + 1] = next_plen_out
-            dec_kv[c + 1] = next_dkv_out
-            dec_pos[c + 1] = next_dpos_out
-            dec_last[c + 1] = next_dlast_out
 
     return HierarchicalCache(
         mode=cache.mode,
@@ -431,6 +763,7 @@ def _advance_step(
         dec_last=tuple(dec_last),
         stream_len=tuple(stream_len),
         pending_dec0=pending_dec0,
+        pending_block=pending_block,
     )
 
 
@@ -613,35 +946,67 @@ def _parallel_meta_step(
 ) -> tuple[jax.Array, HierarchicalCache]:
     """Generate and commit one complete meta-context atomically (RecGen Appendix B)."""
     L = config.num_levels
+    B = cache.pending[0].shape[0]
     generated: list[jax.Array | None] = [None] * L
     generated[L - 1] = _decode_latent_chunks(
         params, config, L - 1, cache.prefixes[L - 1]
     )
+    use_predictive = config.converter_alignment == "predictive_parent"
     for c in reversed(range(1, L - 1)):
-        prefixes_c = _prefix_grid(
-            cache.prefixes[c],
-            params.converters[c],
-            generated[c + 1],
-            config.converter_prefix_lengths[c],
-            config.decoder_hidden_sizes[c],
-        )
+        if use_predictive:
+            prefixes_c = linear(params.converters[c].expand, generated[c + 1]).reshape(
+                B,
+                generated[c + 1].shape[1],
+                config.converter_prefix_lengths[c],
+                config.decoder_hidden_sizes[c],
+            )
+        else:
+            prefixes_c = _prefix_grid(
+                cache.prefixes[c],
+                params.converters[c],
+                generated[c + 1],
+                config.converter_prefix_lengths[c],
+                config.decoder_hidden_sizes[c],
+            )
         generated[c] = _decode_latent_chunks(params, config, c, prefixes_c)
 
-    token_prefixes = _prefix_grid(
-        cache.prefixes[0],
-        params.converters[0],
-        generated[1],
-        config.converter_prefix_lengths[0],
-        config.decoder_hidden_sizes[0],
-    )
+    if use_predictive:
+        token_prefixes = linear(params.converters[0].expand, generated[1]).reshape(
+            B,
+            generated[1].shape[1],
+            config.converter_prefix_lengths[0],
+            config.decoder_hidden_sizes[0],
+        )
+    else:
+        token_prefixes = _prefix_grid(
+            cache.prefixes[0],
+            params.converters[0],
+            generated[1],
+            config.converter_prefix_lengths[0],
+            config.decoder_hidden_sizes[0],
+        )
     tokens = _decode_token_chunks(params, config, token_prefixes, cache.stream_len[0])
 
-    # Coarsest encoder step over generated[L - 1] ([B, C_{L-1}, D])
+    # Coarsest encoder step over block feedback or generated[L - 1]
+    if config.feedback_mode == "block_token":
+        x0_blk = embed_tokens(params, tokens, offset=cache.stream_len[0])
+        enc_top_in = encoder_level_forward(
+            params.encoder_levels[0],
+            config,
+            0,
+            x0_blk,
+            kv_cache=None,
+        )
+    elif config.feedback_mode == "block_latent":
+        enc_top_in = apply_latent_feedback(params, config, generated[L - 1])
+    else:
+        enc_top_in = generated[L - 1]
+
     top_parent, new_top_kv = encoder_level_forward(
         params.encoder_levels[L - 1],
         config,
         L - 1,
-        generated[L - 1],
+        enc_top_in,
         kv_cache=cache.enc_kv[L - 1],
         cache_pos=cache.enc_pos[L - 1],
         prefill=False,
@@ -649,14 +1014,18 @@ def _parallel_meta_step(
 
     new_prefixes = []
     for c in range(L - 1):
-        new_prefixes.append(
-            converter_next_prefix(
-                params.converters[c],
-                generated[c + 1][:, -1:, :],
-                config.converter_prefix_lengths[c],
-                config.decoder_hidden_sizes[c],
+        if use_predictive:
+            # Unused inside scan; refreshed top-down in parallel_meta_scan if needed.
+            new_prefixes.append(cache.prefixes[c])
+        else:
+            new_prefixes.append(
+                converter_next_prefix(
+                    params.converters[c],
+                    generated[c + 1][:, -1:, :],
+                    config.converter_prefix_lengths[c],
+                    config.decoder_hidden_sizes[c],
+                )
             )
-        )
     new_prefixes.append(
         converter_next_prefix(
             params.converters[L - 1],
@@ -694,6 +1063,7 @@ def _parallel_meta_step(
         dec_last=cache.dec_last,
         stream_len=tuple(new_stream_len),
         pending_dec0=cache.pending_dec0,
+        pending_block=cache.pending_block,
     )
     return tokens, new_cache
 
@@ -723,15 +1093,54 @@ def parallel_meta_scan(
     tokens = jnp.transpose(toks_mbt, (1, 0, 2)).reshape(B, num_meta_steps * meta)
 
     if rebuild_dec_kv:
-        dec_kv, dec_pos, dec_last = _init_decoder_kv(
-            params, config, final_cache.prefixes, final_cache.pending
-        )
+        if config.converter_alignment == "predictive_parent":
+            L = config.num_levels
+            dtype = final_cache.pending[0].dtype
+            rope_theta = config.rope_theta if config.block_type == "llama" else None
+            dec_kv_blank = allocate_photon_dec_kv(B, config, dtype)
+            prefixes_rebuilt: list[jax.Array | None] = [None] * L
+            dec_kv_list: list[tuple[tuple[jax.Array, jax.Array], ...] | None] = [None] * L
+            dec_pos_list: list[jax.Array | None] = [None] * L
+            dec_last_list: list[jax.Array | None] = [None] * L
+
+            for c in reversed(range(L)):
+                R_c = config.converter_prefix_lengths[c]
+                D_dec = config.decoder_hidden_sizes[c]
+                if c == L - 1:
+                    pref_c = final_cache.prefixes[L - 1]
+                else:
+                    pref_c = converter_next_prefix(
+                        params.converters[c], dec_last_list[c + 1], R_c, D_dec
+                    )
+                last_c, kv_c = local_decoder_step(
+                    params.decoders[c],
+                    pref_c.reshape(B, R_c, D_dec),
+                    dec_kv_blank[c],
+                    0,
+                    config.num_heads,
+                    rope_theta,
+                    prefill=True,
+                )
+                prefixes_rebuilt[c] = pref_c
+                dec_kv_list[c] = kv_c
+                dec_pos_list[c] = jnp.asarray(R_c, dtype=jnp.int32)
+                dec_last_list[c] = last_c
+
+            prefixes_out = tuple(prefixes_rebuilt)
+            dec_kv = tuple(dec_kv_list)
+            dec_pos = tuple(dec_pos_list)
+            dec_last = tuple(dec_last_list)
+        else:
+            prefixes_out = final_cache.prefixes
+            dec_kv, dec_pos, dec_last = _init_decoder_kv(
+                params, config, final_cache.prefixes, final_cache.pending
+            )
         final_cache = HierarchicalCache(
             mode=final_cache.mode,
             chunk_sizes=final_cache.chunk_sizes,
             enc_kv=final_cache.enc_kv,
             enc_pos=final_cache.enc_pos,
-            prefixes=final_cache.prefixes,
+            prefixes=prefixes_out,
             pending=final_cache.pending,
             pending_len=final_cache.pending_len,
             dec_kv=dec_kv,
@@ -739,6 +1148,11 @@ def parallel_meta_scan(
             dec_last=dec_last,
             stream_len=final_cache.stream_len,
             pending_dec0=final_cache.pending_dec0,
+            pending_block=(
+                jnp.zeros_like(final_cache.pending_block)
+                if final_cache.pending_block is not None
+                else None
+            ),
         )
     return tokens, final_cache
 

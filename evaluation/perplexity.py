@@ -8,6 +8,7 @@ from pathlib import Path
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -16,8 +17,11 @@ from photon_tpu import (
     PhotonParams,
     VanillaConfig,
     VanillaParams,
+    apply_latent_feedback,
     hierarchical_prefill,
+    normalized_latent_alignment_loss,
     photon_forward,
+    photon_forward_block_feedback,
     vanilla_forward,
 )
 from photon_tpu.generate import _decode_latent_chunks, _prefix_grid
@@ -29,6 +33,7 @@ from photon_tpu.model import (
     encoder_level_forward,
     local_decoder_forward,
 )
+from photon_tpu.nn import linear
 
 
 def _nll_sum(logits: jax.Array, targets: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -96,6 +101,7 @@ def recgen_conditioned_logits(
     *,
     prefix_len: int = 64,
     attn_backend: str = "auto",
+    remat_scan: bool = False,
 ) -> jax.Array:
     """Compute next-token logits on ``input_ids[:, prefix_len:]`` under autonomous RecGen upper states.
 
@@ -111,6 +117,10 @@ def recgen_conditioned_logits(
     L = cfg.num_levels
     if L < 2:
         raise ValueError("RecGen-conditioned PPL requires num_levels >= 2")
+    if cfg.feedback_mode == "block_token":
+        return photon_forward_block_feedback(
+            params, cfg, input_ids, attn_backend=attn_backend
+        ).logits[:, prefix_len - 1 : -1, :]
     B, T = input_ids.shape
     meta = cfg.total_compression
     if prefix_len < meta or prefix_len % meta != 0:
@@ -130,6 +140,8 @@ def recgen_conditioned_logits(
         params, cfg, prefix_ids, cont_len, mode="recgen", attn_backend=attn_backend
     )
 
+    use_predictive = cfg.converter_alignment == "predictive_parent"
+
     def _upper_meta_step(carry, _):
         prefixes_c, enc_kv_top, enc_pos_top = carry
         prefixes_list = list(prefixes_c)
@@ -138,29 +150,50 @@ def recgen_conditioned_logits(
             params, cfg, L - 1, prefixes_list[L - 1]
         )
         for c in reversed(range(1, L - 1)):
-            p_c = _prefix_grid(
-                prefixes_list[c],
-                params.converters[c],
-                generated[c + 1],
-                cfg.converter_prefix_lengths[c],
-                cfg.decoder_hidden_sizes[c],
-            )
+            if use_predictive:
+                p_c = linear(params.converters[c].expand, generated[c + 1]).reshape(
+                    B,
+                    generated[c + 1].shape[1],
+                    cfg.converter_prefix_lengths[c],
+                    cfg.decoder_hidden_sizes[c],
+                )
+            else:
+                p_c = _prefix_grid(
+                    prefixes_list[c],
+                    params.converters[c],
+                    generated[c + 1],
+                    cfg.converter_prefix_lengths[c],
+                    cfg.decoder_hidden_sizes[c],
+                )
             generated[c] = _decode_latent_chunks(params, cfg, c, p_c)
 
-        tok_prefixes = _prefix_grid(
-            prefixes_list[0],
-            params.converters[0],
-            generated[1],
-            cfg.converter_prefix_lengths[0],
-            cfg.decoder_hidden_sizes[0],
-        )
+        if use_predictive:
+            tok_prefixes = linear(params.converters[0].expand, generated[1]).reshape(
+                B,
+                generated[1].shape[1],
+                cfg.converter_prefix_lengths[0],
+                cfg.decoder_hidden_sizes[0],
+            )
+        else:
+            tok_prefixes = _prefix_grid(
+                prefixes_list[0],
+                params.converters[0],
+                generated[1],
+                cfg.converter_prefix_lengths[0],
+                cfg.decoder_hidden_sizes[0],
+            )
 
         # Advance coarsest encoder F^(L) solely on autonomous generated[L - 1]
+        enc_top_in = (
+            apply_latent_feedback(params, cfg, generated[L - 1], attn_backend=attn_backend)
+            if cfg.feedback_mode == "block_latent"
+            else generated[L - 1]
+        )
         top_parent, new_enc_kv_top = encoder_level_forward(
             params.encoder_levels[L - 1],
             cfg,
             L - 1,
-            generated[L - 1],
+            enc_top_in,
             kv_cache=enc_kv_top,
             cache_pos=enc_pos_top,
             prefill=False,
@@ -168,14 +201,17 @@ def recgen_conditioned_logits(
 
         new_prefixes = []
         for c in range(L - 1):
-            new_prefixes.append(
-                converter_next_prefix(
-                    params.converters[c],
-                    generated[c + 1][:, -1:, :],
-                    cfg.converter_prefix_lengths[c],
-                    cfg.decoder_hidden_sizes[c],
+            if use_predictive:
+                new_prefixes.append(prefixes_list[c])
+            else:
+                new_prefixes.append(
+                    converter_next_prefix(
+                        params.converters[c],
+                        generated[c + 1][:, -1:, :],
+                        cfg.converter_prefix_lengths[c],
+                        cfg.decoder_hidden_sizes[c],
+                    )
                 )
-            )
         new_prefixes.append(
             converter_next_prefix(
                 params.converters[L - 1],
@@ -187,8 +223,9 @@ def recgen_conditioned_logits(
         return (tuple(new_prefixes), new_enc_kv_top, enc_pos_top + 1), tok_prefixes
 
     init_carry = (cache.prefixes, cache.enc_kv[L - 1], cache.enc_pos[L - 1])
+    step_fn = jax.checkpoint(_upper_meta_step) if remat_scan else _upper_meta_step
     _, tok_prefixes_m = jax.lax.scan(
-        _upper_meta_step, init_carry, xs=None, length=num_meta
+        step_fn, init_carry, xs=None, length=num_meta
     )
     # tok_prefixes_m: [num_meta, B, G_0, R_0, D_0] -> [B, num_meta * G_0, R_0, D_0]
     g0 = math.prod(cfg.chunk_sizes[1:])
@@ -246,4 +283,116 @@ def eval_recgen_conditioned_ppl(
         "recgen_cond_ppl": float(math.exp(min(mean_nll, 20.0))),
         "tokens_evaluated": int(tot_cnt),
         "prefix_len": int(prefix_len),
+    }
+
+
+def eval_distance_nll_profile(
+    params: PhotonParams,
+    cfg: PhotonConfig,
+    val_dataset,
+    *,
+    batch_size: int = 16,
+    max_batches: int = 32,
+    prefix_len: int = 64,
+    attn_backend: str = "auto",
+) -> dict:
+    """Evaluate standard vs. RecGen continuation NLL across distance from prefill boundary."""
+    cont_len = int(val_dataset.seq_len) - int(prefix_len)
+    if cont_len <= 0:
+        raise ValueError(f"val seq_len={val_dataset.seq_len} must exceed prefix_len={prefix_len}")
+
+    @jax.jit
+    def _eval_std_and_health(p, x):
+        out = photon_forward(p, cfg, x, attn_backend=attn_backend)
+        std_logits = out.logits[:, prefix_len - 1 : -1, :].astype(jnp.float32)
+        targets = x[:, prefix_len:]
+        lse = jax.nn.logsumexp(std_logits, axis=-1)
+        tgt = jnp.take_along_axis(std_logits, targets[..., None], axis=-1)[..., 0]
+        pos_nll_sum = jnp.sum(lse - tgt, axis=0)
+        align_loss, metrics = normalized_latent_alignment_loss(
+            out.reconstructions, out.encoder_streams, stop_grad_target=True
+        )
+        return pos_nll_sum, align_loss, metrics
+
+    @jax.jit
+    def _eval_rec(p, x):
+        rec_logits = recgen_conditioned_logits(
+            p, cfg, x, prefix_len=prefix_len, attn_backend=attn_backend
+        ).astype(jnp.float32)
+        targets = x[:, prefix_len:]
+        lse = jax.nn.logsumexp(rec_logits, axis=-1)
+        tgt = jnp.take_along_axis(rec_logits, targets[..., None], axis=-1)[..., 0]
+        return jnp.sum(lse - tgt, axis=0)
+
+    std_pos_sum = np.zeros(cont_len, dtype=np.float64)
+    rec_pos_sum = np.zeros(cont_len, dtype=np.float64)
+    align_loss_sum = 0.0
+    health_sums: dict[str, float] = {}
+    total_seqs = 0
+    n_batches = min(max_batches, max(1, val_dataset.num_sequences // batch_size))
+
+    for b in range(n_batches):
+        xb, _ = val_dataset.get_batch(b, batch_size)
+        xb_j = jnp.asarray(xb)
+        s_sum, a_loss, metrics = _eval_std_and_health(params, xb_j)
+        r_sum = _eval_rec(params, xb_j)
+        std_pos_sum += np.asarray(s_sum, dtype=np.float64)
+        rec_pos_sum += np.asarray(r_sum, dtype=np.float64)
+        align_loss_sum += float(a_loss)
+        for k, v in metrics.items():
+            health_sums[k] = health_sums.get(k, 0.0) + float(v)
+        total_seqs += xb.shape[0]
+
+    std_pos = std_pos_sum / float(total_seqs)
+    rec_pos = rec_pos_sum / float(total_seqs)
+
+    std_cont_nll = float(np.mean(std_pos))
+    rec_cont_nll = float(np.mean(rec_pos))
+
+    meta = cfg.total_compression
+    per_meta_std = []
+    per_meta_rec = []
+    for m in range(cont_len // meta):
+        sl = slice(m * meta, (m + 1) * meta)
+        per_meta_std.append(float(np.mean(std_pos[sl])))
+        per_meta_rec.append(float(np.mean(rec_pos[sl])))
+
+    bucket_specs = [
+        ("d_1_32", 0, 32),
+        ("d_33_64", 32, 64),
+        ("d_65_128", 64, 128),
+        ("d_129_256", 128, 256),
+        ("d_257_448", 256, 448),
+    ]
+    buckets = {}
+    for name, lo, hi in bucket_specs:
+        if lo >= cont_len:
+            continue
+        hi_c = min(hi, cont_len)
+        s_val = float(np.mean(std_pos[lo:hi_c]))
+        r_val = float(np.mean(rec_pos[lo:hi_c]))
+        buckets[name] = {
+            "range": [lo + 1, hi_c],
+            "std_nll": s_val,
+            "std_ppl": float(math.exp(min(s_val, 20.0))),
+            "recgen_nll": r_val,
+            "recgen_ppl": float(math.exp(min(r_val, 20.0))),
+        }
+
+    health = {k: v / float(n_batches) for k, v in health_sums.items()}
+    health["align_loss"] = align_loss_sum / float(n_batches)
+
+    return {
+        "prefix_len": int(prefix_len),
+        "cont_len": cont_len,
+        "sequences_evaluated": int(total_seqs),
+        "std_cont_nll": std_cont_nll,
+        "std_cont_ppl": float(math.exp(min(std_cont_nll, 20.0))),
+        "recgen_cont_nll": rec_cont_nll,
+        "recgen_cont_ppl": float(math.exp(min(rec_cont_nll, 20.0))),
+        "gap_nats": rec_cont_nll - std_cont_nll,
+        "latent_health": health,
+        "distance_buckets": buckets,
+        "per_meta_std_nll": per_meta_std,
+        "per_meta_recgen_nll": per_meta_rec,
     }

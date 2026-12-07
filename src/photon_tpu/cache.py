@@ -32,6 +32,7 @@ class HierarchicalCache:
     dec_last: tuple[jax.Array, ...]  # [B, 1, D_c] per level
     stream_len: tuple[jax.Array, ...]  # int32 scalar per level (L+1)
     pending_dec0: jax.Array | None = None  # [B, C_0, D_dec0] when asymmetric
+    pending_block: jax.Array | None = None  # [B, C_0 * C_1, D_enc0] for block_token feedback
 
 
 @jax.tree_util.register_dataclass
@@ -170,6 +171,9 @@ def memory_report(cache: HierarchicalCache | VanillaKVCache) -> dict:
         plen0 = int(cache.pending_len[0])
         bounded += B * plen0 * p0.shape[2] * int(p0.dtype.itemsize)
 
+    if cache.pending_block is not None:
+        bounded += _tensor_nbytes(cache.pending_block)
+
     allocated_bounded = (
         sum(_tensor_nbytes(p) for p in cache.pending)
         + sum(_tensor_nbytes(p) for p in cache.prefixes)
@@ -180,6 +184,7 @@ def memory_report(cache: HierarchicalCache | VanillaKVCache) -> dict:
         )
         + sum(_tensor_nbytes(d) for d in cache.dec_last)
         + (_tensor_nbytes(cache.pending_dec0) if cache.pending_dec0 is not None else 0)
+        + (_tensor_nbytes(cache.pending_block) if cache.pending_block is not None else 0)
     )
 
     growing = sum(growing_per_level)

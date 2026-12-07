@@ -90,8 +90,24 @@ def adamw_update(
     weight_decay: float = 0.1,
     max_grad_norm: float | None = 1.0,
     decay_1d: bool = False,
+    trainable_mask: Any | None = None,
 ) -> tuple[Any, AdamWState, jax.Array]:
     """Perform one decoupled AdamW step on float32 master weights."""
+    p_leaves, p_treedef = jax.tree_util.tree_flatten(params_fp32)
+    mask_leaves: list[bool]
+    if trainable_mask is not None:
+        raw_mask_leaves, m_treedef = jax.tree_util.tree_flatten(trainable_mask)
+        if m_treedef != p_treedef:
+            raise ValueError("trainable_mask PyTree structure must match params_fp32")
+        mask_leaves = [bool(t) for t in raw_mask_leaves]
+        g_raw_leaves = jax.tree_util.tree_leaves(grads)
+        grads = jax.tree_util.tree_unflatten(
+            p_treedef,
+            [g if t else jnp.zeros_like(g) for g, t in zip(g_raw_leaves, mask_leaves)],
+        )
+    else:
+        mask_leaves = [True] * len(p_leaves)
+
     lr_f = jnp.asarray(lr, dtype=jnp.float32)
     clipped_grads, grad_norm = clip_by_global_norm(grads, max_grad_norm)
     next_step = opt_state.step + jnp.asarray(1, dtype=jnp.int32)
@@ -115,17 +131,21 @@ def adamw_update(
         new_p = p32 - lr_f * m_hat / (jnp.sqrt(v_hat) + eps)
         return new_p, new_m, new_v
 
-    p_leaves, p_treedef = jax.tree_util.tree_flatten(params_fp32)
     g_leaves = jax.tree_util.tree_leaves(clipped_grads)
     m_leaves = jax.tree_util.tree_leaves(opt_state.m)
     v_leaves = jax.tree_util.tree_leaves(opt_state.v)
 
     out_p, out_m, out_v = [], [], []
-    for p, g, m, v in zip(p_leaves, g_leaves, m_leaves, v_leaves):
-        np_leaf, nm_leaf, nv_leaf = _update_leaf(p, g, m, v)
-        out_p.append(np_leaf)
-        out_m.append(nm_leaf)
-        out_v.append(nv_leaf)
+    for p, g, m, v, trainable in zip(p_leaves, g_leaves, m_leaves, v_leaves, mask_leaves):
+        if not trainable:
+            out_p.append(p)
+            out_m.append(m)
+            out_v.append(v)
+        else:
+            np_leaf, nm_leaf, nv_leaf = _update_leaf(p, g, m, v)
+            out_p.append(np_leaf)
+            out_m.append(nm_leaf)
+            out_v.append(nv_leaf)
 
     new_params = jax.tree_util.tree_unflatten(p_treedef, out_p)
     new_state = AdamWState(

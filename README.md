@@ -43,13 +43,16 @@ For the v0.1 release, **`PHOTON A1` (`L=1, C=(4,)`)** is the supported trained m
 
 | Model / Study | Config & Execution Path | Params | Val PPL (Full / Cont) | `256+512` (`B=16`) Decode | `256+512` State / sample | Greedy `rep4` |
 |---|---|---:|---:|---:|---:|---:|
-| **`NanoVanilla`** (`100M` tok) | `13L, D=384` (Standard AR) | 26.16M | **3.87 / 3.69** | 29,614 tok/s | 14.625 MiB | 6.75% |
-| **`PHOTON A1`** (`100M` tok, **supported**) | `L=1, C=(4,), enc=6, dec=6` (`A1` decode) | 25.08M | **4.98 / 4.80** | **52,450 tok/s (`1.77×`)** | **1.707 MiB (`8.57×` smaller)** | **3.97%** |
+| **`NanoVanilla`** (`100M` tok, `1.63e16` FLOPs) | `13L, D=384` (Standard AR) | 26.16M | **3.87 / 3.69** | 28,911 tok/s | 14.625 MiB | 7.01% |
+| **`PHOTON A1`** (`181M` tok, `1.63e16` FLOPs) | `L=1, C=(4,), enc=6, dec=6` (`A1` decode) | 25.08M | **4.42 / 4.25** | **52,178 tok/s (`1.80×`)** | **1.707 MiB (`8.57×` smaller)** | **2.38%** |
+| **`A_pred` HierGen** (`270M` tok, `1.63e16` FLOPs) | `L=2, C=(4,4), predictive_parent` (closed-loop) | 25.97M | 4.49 / 4.32 | 26,892 tok/s | **1.077 MiB (`13.6×` smaller)** | 3.44% |
+| **`Large-A1`** (`100M` tok, `1.62e16` FLOPs) | `L=1, C=(4,), D1=768, enc=8, dec=6` | 72.18M | 4.69 / 4.51 | 44,726 tok/s (`1.55×`) | 4.520 MiB | 3.57% |
+| **`Large-L2`** (`100M` tok, `1.58e16` FLOPs) | `L=2, C=(4,4), D2=1536, enc=(3,9), dec=(3,4)` | 279.92M | 6.21 / 6.03 | 24,580 tok/s | 3.400 MiB | 8.47% |
 | **`A1-13L` Converted** (`20M` adapt + KD) | `L=1, C=(4,), enc=6, dec=7` (`100%` Vanilla weights) | 27.05M | 5.68 / 5.49 (`9.11` rnd) | **48,763 tok/s (`1.65×`)** | **1.710 MiB (`8.55×` smaller)** | **2.12%** |
-| **`A_pred` HierGen** (`100M` tok) | `L=2, C=(4,4), predictive_parent` (closed-loop) | 25.97M | 5.49 / 5.31 | 29,973 tok/s | 1.077 MiB | **3.57%** |
 | **`C+ @ 10M` / `fb_block_token`** | `L=2, C=(4,4)` (open-loop `RecGen` / 16-tok feedback) | 25.97M | `39.79` / `14.28` | `548.3K` / `397.7K` tok/s | `0.233` / `0.236` MiB | 74.1% / 21.8% |
 
-- **Adaptation takeaway:** Reusing all `26.16M` `NanoVanilla` weights (`conv_b_distill`, `20M` tokens, `3.12e+15` FLOPs including `34.8%` teacher forward inference) cuts continuation PPL from **`9.11`** (random init + KD) to **`5.49`** while retaining **`1.65×`** decode throughput and **`8.55×`** smaller KV state, though a quality gap to the teacher remains.
+- **Standing on Shoulders — Experiment Library (`01..06`):** Read [**`docs/EXPERIMENTS_INDEX.md`**](docs/EXPERIMENTS_INDEX.md) for all 6 controlled studies (both successes and dead ends so others don't repeat them), including [06_compute_matched_tournament.md](docs/experiments/06_compute_matched_tournament.md).
+- **Compute-matched & adaptation takeaways:** At equal `1.63e+16` FLOPs, spending FLOPs on **more tokens** (`181M A1 -> 4.25` cont PPL; `270M L=2 predictive_parent -> 4.32` cont PPL, `slot_0 gap +0.0074` nats) outperformed coarse-heavy inflation (`72M Large-A1 -> 4.51`; `280M Large-L2 -> 6.03` due to `6.25M` meta-token starvation), while `NanoVanilla` (`3.69`) still leads held-out perplexity. Separately, reusing 100% of `NanoVanilla`'s weights (`conv_b_distill`, `20M` tokens) cut continuation PPL from **`9.11`** (random init + KD) to **`5.49`**.
 
 ## One-GPU Training & Adaptation Recipes
 
@@ -88,13 +91,14 @@ A `768`-token GPU run does not exercise the long-context KV-cache bottleneck. Ro
 
 ## Project Structure
 
+- `docs/EXPERIMENTS_INDEX.md`: "Standing on Shoulders" index of all 6 controlled studies (`docs/experiments/01..06`)
 - `docs/TRAINING_AND_ADAPTING_PHOTON.md`: Master write-up, adaptation results, and `L=2` failure analyses
 - `BENCHMARK_TPU_V5E.md`: Complete Round 1 `1x TPU v5e-1` inference benchmark report (`paper600m` & `tpu600m`)
 - `demo/generate_story.py`: Side-by-side interactive story generator & speed/KV comparison CLI
 - `scripts/export_release.py`: Compact `bfloat16_u16` inference bundle exporter (`.tar.gz` + SHA256 `manifest.json`)
 - `src/photon_tpu/`: Pure-JAX/Pallas PHOTON & Vanilla implementation (`config.py`, `nn.py`, `model.py`, `cache.py`, `generate.py`, `vanilla.py`, `weights.py`, `sharding.py`, `pricing.py`)
 - `training/`: 4K BPE TinyStories pipeline (`data.py`), AdamW with `trainable_mask` (`optim.py`), full & compact BF16 checkpointing (`checkpoint.py`), pretrainer (`train.py`), `L=2` continuation/feedback runner (`continue_study.py`), and `NanoVanilla -> A1-13L` converter (`convert_vanilla.py`)
-- `evaluation/`: Perplexity & `p % 4`/`p % 16` diagnostics (`perplexity.py`), repetition/throughput evaluation (`recgen_quality.py`), and conversion evaluation (`eval_conversion_study.py`)
+- `evaluation/`: Perplexity & `p % 4`/`p % 16` diagnostics (`perplexity.py`), repetition/throughput evaluation (`recgen_quality.py`), conversion evaluation (`eval_conversion_study.py`), and tournament evaluation (`eval_tournament.py`)
 - `notebooks/photon_tpu_playground.ipynb`: Interactive Colab TPU playground using trained `A1` & `NanoVanilla` weights
 - `notebooks/train_nanophoton.ipynb`: Controlled NanoPHOTON training notebook in Colab
 - `notebooks/photon_tpu_benchmark.ipynb`: TPU `v5e-1` random-weight scaling benchmark notebook

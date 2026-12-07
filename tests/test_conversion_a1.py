@@ -16,12 +16,14 @@ from photon_tpu import (
     VanillaConfig,
     count_params,
     hierarchical_prefill,
+    init_photon_params,
     init_vanilla_params,
     next_token_logits,
     photon_decode,
     photon_forward,
 )
 from training.checkpoint import load_checkpoint, save_checkpoint, save_inference_checkpoint
+from training.train import build_model_config, estimate_train_flops_per_token
 from training.convert_vanilla import (
     build_a1_from_vanilla_config,
     build_interface_trainable_mask,
@@ -394,3 +396,33 @@ def test_inference_checkpoint_bf16_roundtrip(tmp_path: Path):
         np.testing.assert_array_equal(
             np.asarray(a.view(jnp.uint16)), np.asarray(b.view(jnp.uint16))
         )
+
+
+def test_coarse_heavy_tournament_scales():
+    v_cfg = build_model_config("vanilla", "nano30m")
+    v_flops = estimate_train_flops_per_token("vanilla", v_cfg, 512)
+
+    a1_cfg = build_model_config("photon_a", "nano_a1_large")
+    a1_flops = estimate_train_flops_per_token("photon_a", a1_cfg, 512)
+    a1_params = init_photon_params(jax.random.PRNGKey(61), a1_cfg, dtype=jnp.bfloat16)
+    a1_count = count_params(a1_params)["total"]
+    assert 70_000_000 < a1_count < 75_000_000
+    assert a1_flops <= v_flops
+
+    l2_cfg = build_model_config(
+        "photon_a", "nano_l2_large", converter_alignment="predictive_parent"
+    )
+    l2_flops = estimate_train_flops_per_token("photon_a", l2_cfg, 512)
+    l2_params = init_photon_params(jax.random.PRNGKey(62), l2_cfg, dtype=jnp.bfloat16)
+    l2_count = count_params(l2_params)["total"]
+    assert 275_000_000 < l2_count < 285_000_000
+    assert l2_flops <= v_flops
+
+    # Verify tiny forward & prefill sanity
+    ids = jax.random.randint(jax.random.PRNGKey(63), (1, 16), 0, 4096)
+    lg_a1 = photon_forward(a1_params, a1_cfg, ids).logits
+    assert lg_a1.shape == (1, 16, 4096)
+    assert jnp.all(jnp.isfinite(lg_a1))
+
+    c_l2 = hierarchical_prefill(l2_params, l2_cfg, ids, 4, mode="recgen")
+    assert jnp.all(jnp.isfinite(next_token_logits(l2_params, c_l2)))

@@ -113,6 +113,42 @@ def build_model_config(
                 tie_word_embeddings=False,
                 max_position_embeddings=2048,
             )
+        if norm_scale == "nanoa1large":
+            return PhotonConfig(
+                vocab_size=vs,
+                num_levels=1,
+                chunk_sizes=(4,),
+                encoder_hidden_sizes=(384, 768),
+                decoder_hidden_sizes=(384, 768),
+                encoder_layers=(8,),
+                decoder_layers=(6,),
+                chunker_types=("paper_concat",),
+                converter_prefix_lengths=(2,),
+                converter_alignment=converter_alignment,
+                num_heads=6,
+                mlp_ratio=4.0,
+                intermediate_size=None,
+                tie_word_embeddings=False,
+                max_position_embeddings=2048,
+            )
+        if norm_scale == "nanol2large":
+            return PhotonConfig(
+                vocab_size=vs,
+                num_levels=2,
+                chunk_sizes=(4, 4),
+                encoder_hidden_sizes=(96, 384, 1536),
+                decoder_hidden_sizes=(384, 384, 1536),
+                encoder_layers=(3, 9),
+                decoder_layers=(3, 4),
+                chunker_types=("pure_concat", "paper_concat"),
+                converter_prefix_lengths=(2, 2),
+                converter_alignment=converter_alignment,
+                num_heads=12,
+                mlp_ratio=4.0,
+                intermediate_size=None,
+                tie_word_embeddings=False,
+                max_position_embeddings=2048,
+            )
         raise ValueError(f"unknown scale for {variant}: {scale}")
 
     raise ValueError(f"unknown variant {variant!r}; choose from {VARIANTS}")
@@ -165,11 +201,20 @@ def estimate_train_flops_per_token(
     for l in range(L):
         scale = math.prod(cfg.chunk_sizes[: l + 1])
         len_l = max(1.0, seq_len / scale)
+        d_in = cfg.encoder_hidden_sizes[l]
         d_l = cfg.encoder_hidden_sizes[l + 1]
+        ctype = cfg.chunker_types[l]
+        chunk_proj = 0.0
+        if ctype in ("concat", "paper_concat"):
+            chunk_proj = 2.0 * cfg.chunk_sizes[l] * d_in * d_l
+        elif ctype in ("mean", "last_token", "attn_pool"):
+            chunk_proj = 2.0 * d_in * d_l
+            if ctype == "attn_pool":
+                chunk_proj += 4.0 * d_in * d_in * cfg.chunk_sizes[l]
         blk = _block_flops(
             d_l, cfg.block_type, cfg.mlp_ratio, cfg.intermediate_size, 0.5 * len_l
         )
-        fl = (cfg.encoder_layers[l] * blk) / scale
+        fl = (cfg.encoder_layers[l] * blk + chunk_proj) / scale
         enc_level_flops.append(fl)
         fwd += fl
 
@@ -591,7 +636,15 @@ def main(argv: list[str] | None = None) -> dict:
     parser.add_argument("--variant", choices=list(VARIANTS), required=True)
     parser.add_argument(
         "--scale",
-        choices=["tiny", "nano30m", "nano_a1", "nano_a2", "nano_a3"],
+        choices=[
+            "tiny",
+            "nano30m",
+            "nano_a1",
+            "nano_a2",
+            "nano_a3",
+            "nano_a1_large",
+            "nano_l2_large",
+        ],
         default="nano30m",
     )
     parser.add_argument("--vocab-size", type=int, default=None)

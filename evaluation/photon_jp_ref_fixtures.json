@@ -1,7 +1,7 @@
 {
   "checkpoint": "ChiTako/unofficial-photon-repro-ja-250m-v4-2b",
   "revision": "f522988ff2f4db51a7bb04ab3c593f1d4c4f7bac",
-  "safetensors_sha256": null,
+  "safetensors_sha256": "760cc776d63dd6f4c0c348ee0837feca26155684298fa3d2e608bbf39f7536b6",
   "greedy_prompts": [
     {
       "name": "short_unaligned_p3",

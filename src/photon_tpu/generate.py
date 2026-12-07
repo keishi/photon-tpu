@@ -11,16 +11,19 @@ from .cache import (
     HierarchicalCache,
     allocate_photon_dec_kv,
     allocate_photon_enc_kv,
+    allocate_photon_enc_kv_b,
 )
 from .config import PhotonConfig
 from .model import (
     PhotonParams,
+    _overlap_2c_windows,
     apply_latent_feedback,
     apply_lm_head,
     converter_forward,
     converter_next_prefix,
     dec_token_states,
     embed_tokens,
+    encode_l1_stream,
     encoder_level_forward,
     local_decoder_step,
     photon_prefill_core,
@@ -96,6 +99,230 @@ def _init_decoder_kv(
     return tuple(dec_kv_out), tuple(dec_pos_out), tuple(dec_last_out)
 
 
+def _prefill_l1_variant(
+    params: PhotonParams,
+    config: PhotonConfig,
+    input_ids: jax.Array,
+    max_new_tokens: int,
+    *,
+    mode: str,
+    attn_backend: str,
+) -> HierarchicalCache:
+    """Prefill L=1 architectural variants (overlap_2c, dual_same_phase, staggered)."""
+    B, T = input_ids.shape
+    dtype = params.embed.tok.dtype
+    rope_theta = config.rope_theta if config.block_type == "llama" else None
+    max_total_tokens = T + max_new_tokens
+    c = config.chunk_sizes[0]
+    R = config.converter_prefix_lengths[0]
+    D0_enc = config.encoder_hidden_sizes[0]
+    D0_dec = config.decoder_hidden_sizes[0]
+    x0 = embed_tokens(params, input_ids)
+    enc_kv_init = allocate_photon_enc_kv(B, config, max_total_tokens, mode, dtype)
+    enc_kv_b_init = allocate_photon_enc_kv_b(B, config, max_total_tokens, dtype)
+
+    g0 = T // c
+    rem0 = T - g0 * c
+    p0_buf = jnp.zeros((B, c, D0_enc), dtype=dtype)
+    if rem0 > 0:
+        p0_buf = p0_buf.at[:, :rem0, :].set(x0[:, g0 * c :, :])
+    pending_dec0 = None
+    if config.needs_decoder_embedder:
+        pd_buf = jnp.zeros((B, c, D0_dec), dtype=dtype)
+        if rem0 > 0:
+            pd_buf = pd_buf.at[:, :rem0, :].set(
+                dec_token_states(params, input_ids[:, g0 * c :], x0[:, g0 * c :, :])
+            )
+        pending_dec0 = pd_buf
+
+    if config.l1_mode in ("overlap_2c", "dual_same_phase"):
+        if config.l1_mode == "overlap_2c":
+            assert params.l1_left_pad is not None
+            enc_in = _overlap_2c_windows(x0, params.l1_left_pad, c)
+            h1, new_kv_a = encode_l1_stream(
+                params.encoder_levels[0],
+                enc_in,
+                2 * c,
+                config.encoder_hidden_sizes[1],
+                config.chunker_types[0],
+                config.num_heads,
+                rope_theta,
+                kv_cache=enc_kv_init[0],
+                cache_pos=0,
+                prefill=True,
+                attn_backend=attn_backend,
+            )
+            new_kv_b = None
+            prev_chunk_emb = (
+                jnp.broadcast_to(params.l1_left_pad, (B, c, D0_enc))
+                if g0 == 0
+                else x0[:, (g0 - 1) * c : g0 * c, :]
+            )
+        else:
+            assert params.encoder_l1_b is not None
+            D_s = config.effective_l1_stream_dim
+            sh = config.effective_l1_stream_heads
+            ha, new_kv_a = encode_l1_stream(
+                params.encoder_levels[0],
+                x0,
+                c,
+                D_s,
+                config.chunker_types[0],
+                sh,
+                rope_theta,
+                kv_cache=enc_kv_init[0],
+                cache_pos=0,
+                prefill=True,
+                attn_backend=attn_backend,
+            )
+            hb, new_kv_b = encode_l1_stream(
+                params.encoder_l1_b,
+                x0,
+                c,
+                D_s,
+                config.chunker_types[0],
+                sh,
+                rope_theta,
+                kv_cache=enc_kv_b_init,
+                cache_pos=0,
+                prefill=True,
+                attn_backend=attn_backend,
+            )
+            h1 = jnp.concatenate([ha, hb], axis=-1)
+            prev_chunk_emb = None
+
+        pref_last = (
+            converter_forward(params.converters[0], h1[:, :0, :], R, D0_dec, num_chunks=1)
+            if g0 == 0
+            else converter_next_prefix(params.converters[0], h1, R, D0_dec)
+        )
+        dec_kv, dec_pos, dec_last = _init_decoder_kv(
+            params,
+            config,
+            (pref_last,),
+            (p0_buf,),
+            pending_len_ints=(rem0,),
+            pending_dec0=pending_dec0,
+        )
+        return HierarchicalCache(
+            mode=mode,
+            chunk_sizes=config.chunk_sizes,
+            enc_kv=(new_kv_a,),
+            enc_pos=(jnp.asarray(g0, dtype=jnp.int32),),
+            prefixes=(pref_last,),
+            pending=(p0_buf,),
+            pending_len=(jnp.asarray(rem0, dtype=jnp.int32),),
+            dec_kv=dec_kv,
+            dec_pos=dec_pos,
+            dec_last=dec_last,
+            stream_len=(jnp.asarray(T, dtype=jnp.int32), jnp.asarray(g0, dtype=jnp.int32)),
+            pending_dec0=pending_dec0,
+            enc_kv_b=new_kv_b,
+            enc_pos_b=jnp.asarray(g0, dtype=jnp.int32) if new_kv_b is not None else None,
+            prev_chunk_emb=prev_chunk_emb,
+        )
+
+    # Staggered L=1 prefill
+    assert params.encoder_l1_b is not None and params.converter_l1_mid is not None and params.l1_left_pad is not None
+    half = c // 2
+    D_s = config.effective_l1_stream_dim
+    sh = config.effective_l1_stream_heads
+    R_mid = config.l1_mid_prefix_length
+    ha, new_kv_a = encode_l1_stream(
+        params.encoder_levels[0],
+        x0,
+        c,
+        D_s,
+        config.chunker_types[0],
+        sh,
+        rope_theta,
+        kv_cache=enc_kv_init[0],
+        cache_pos=0,
+        prefill=True,
+        attn_backend=attn_backend,
+    )
+    pad_b = jnp.broadcast_to(params.l1_left_pad, (B, half, D0_enc))
+    x_b = jnp.concatenate([pad_b, x0], axis=1)
+    hb, new_kv_b = encode_l1_stream(
+        params.encoder_l1_b,
+        x_b,
+        c,
+        D_s,
+        config.chunker_types[0],
+        sh,
+        rope_theta,
+        kv_cache=enc_kv_b_init,
+        cache_pos=0,
+        prefill=True,
+        attn_backend=attn_backend,
+    )
+    g_b = (T + half) // c
+    start_ab = jnp.broadcast_to(params.converters[0].start_latent, (B, 1, 2 * D_s))
+    start_a, start_b = jnp.split(start_ab, 2, axis=-1)
+    ha_ext = jnp.concatenate([start_a, ha], axis=1)
+    hb_ext = jnp.concatenate([start_b, hb], axis=1)
+
+    last_enc_a = ha_ext[:, g0 : g0 + 1, :]
+    last_enc_b = hb_ext[:, g_b : g_b + 1, :]
+    pref_start = linear(
+        params.converters[0].expand,
+        jnp.concatenate([ha_ext[:, g0 : g0 + 1, :], hb_ext[:, g0 : g0 + 1, :]], axis=-1),
+    ).reshape(B, 1, R, D0_dec)
+
+    dec_kv_blank = allocate_photon_dec_kv(B, config, dtype)[0]
+    tail_buf = pending_dec0 if pending_dec0 is not None else p0_buf
+    parts = [pref_start.reshape(B, R, D0_dec)]
+    if rem0 == 0:
+        dpos_int = R
+    elif rem0 < half:
+        parts.append(tail_buf[:, :rem0, :])
+        dpos_int = R + rem0
+    else:
+        pref_mid = linear(
+            params.converter_l1_mid.expand,
+            jnp.concatenate([ha_ext[:, g0 : g0 + 1, :], hb_ext[:, g0 + 1 : g0 + 2, :]], axis=-1),
+        ).reshape(B, R_mid, D0_dec)
+        parts.append(tail_buf[:, :half, :])
+        parts.append(pref_mid)
+        if rem0 > half:
+            parts.append(tail_buf[:, half:rem0, :])
+        dpos_int = R + R_mid + rem0
+    seq_init = jnp.concatenate(parts, axis=1)
+    dec_last0, dec_kv0 = local_decoder_step(
+        params.decoders[0],
+        seq_init,
+        dec_kv_blank,
+        0,
+        config.num_heads,
+        rope_theta,
+        prefill=True,
+    )
+    prev_chunk_emb = (
+        jnp.broadcast_to(params.l1_left_pad, (B, half, D0_enc))
+        if g0 == 0
+        else x0[:, g0 * c - half : g0 * c, :]
+    )
+    return HierarchicalCache(
+        mode=mode,
+        chunk_sizes=config.chunk_sizes,
+        enc_kv=(new_kv_a,),
+        enc_pos=(jnp.asarray(g0, dtype=jnp.int32),),
+        prefixes=(pref_start,),
+        pending=(p0_buf,),
+        pending_len=(jnp.asarray(rem0, dtype=jnp.int32),),
+        dec_kv=(dec_kv0,),
+        dec_pos=(jnp.asarray(dpos_int, dtype=jnp.int32),),
+        dec_last=(dec_last0,),
+        stream_len=(jnp.asarray(T, dtype=jnp.int32), jnp.asarray(g0, dtype=jnp.int32)),
+        pending_dec0=pending_dec0,
+        enc_kv_b=new_kv_b,
+        enc_pos_b=jnp.asarray(g_b, dtype=jnp.int32),
+        last_enc_a=last_enc_a,
+        last_enc_b=last_enc_b,
+        prev_chunk_emb=prev_chunk_emb,
+    )
+
+
 def hierarchical_prefill(
     params: PhotonParams,
     config: PhotonConfig,
@@ -110,6 +337,15 @@ def hierarchical_prefill(
     B, T = input_ids.shape
     if T < 1:
         raise ValueError("input_ids must have T >= 1")
+    if config.l1_mode != "standard":
+        return _prefill_l1_variant(
+            params,
+            config,
+            input_ids,
+            max_new_tokens,
+            mode=mode,
+            attn_backend=attn_backend,
+        )
     L = config.num_levels
     dtype = params.embed.tok.dtype
     max_total_tokens = T + max_new_tokens
@@ -308,6 +544,297 @@ def next_token_logits(params: PhotonParams, cache: HierarchicalCache) -> jax.Arr
     return apply_lm_head(params, cache.dec_last[0])[:, 0, :]
 
 
+def _advance_step_l1_variant(
+    params: PhotonParams,
+    config: PhotonConfig,
+    cache: HierarchicalCache,
+    token_ids: jax.Array,
+) -> HierarchicalCache:
+    """Single-token cache step for L=1 variants (overlap_2c, dual_same_phase, staggered)."""
+    if token_ids.ndim == 1:
+        token_ids = token_ids[:, None]
+    B = token_ids.shape[0]
+    dtype = params.embed.tok.dtype
+    rope_theta = config.rope_theta if config.block_type == "llama" else None
+    c = config.chunk_sizes[0]
+    R = config.converter_prefix_lengths[0]
+    D0_dec = config.decoder_hidden_sizes[0]
+
+    emb = embed_tokens(params, token_ids, offset=cache.stream_len[0])
+    dec_state = dec_token_states(params, token_ids, emb)
+    p0 = jax.lax.dynamic_update_slice(cache.pending[0], emb, (0, cache.pending_len[0], 0))
+    pending_dec0 = cache.pending_dec0
+    if pending_dec0 is not None:
+        pending_dec0 = jax.lax.dynamic_update_slice(pending_dec0, dec_state, (0, cache.pending_len[0], 0))
+    new_plen = cache.pending_len[0] + 1
+    new_slen0 = cache.stream_len[0] + 1
+    zero_dec_kv0 = allocate_photon_dec_kv(B, config, dtype)[0]
+
+    if config.l1_mode in ("overlap_2c", "dual_same_phase"):
+        def _step_only(args):
+            p, plen, pref, ekv, epos, ekvb, eposb, prev_e, dkv, dpos, _, slen1 = args
+            new_last, new_dkv = local_decoder_step(
+                params.decoders[0], dec_state, dkv, dpos, config.num_heads, rope_theta, prefill=False
+            )
+            return p, plen, pref, ekv, epos, ekvb, eposb, prev_e, new_dkv, dpos + 1, new_last, slen1
+
+        def _chunk_done(args):
+            p, _, _, ekv, epos, ekvb, eposb, prev_e, _, _, _, slen1 = args
+            if config.l1_mode == "overlap_2c":
+                win = jnp.concatenate([prev_e, p], axis=1)
+                h_new, new_ekv = encode_l1_stream(
+                    params.encoder_levels[0],
+                    win,
+                    2 * c,
+                    config.encoder_hidden_sizes[1],
+                    config.chunker_types[0],
+                    config.num_heads,
+                    rope_theta,
+                    kv_cache=ekv,
+                    cache_pos=epos,
+                    prefill=False,
+                )
+                new_ekvb = ekvb
+                new_eposb = eposb
+                new_prev = p
+            else:
+                assert params.encoder_l1_b is not None
+                D_s = config.effective_l1_stream_dim
+                sh = config.effective_l1_stream_heads
+                ha_new, new_ekv = encode_l1_stream(
+                    params.encoder_levels[0],
+                    p,
+                    c,
+                    D_s,
+                    config.chunker_types[0],
+                    sh,
+                    rope_theta,
+                    kv_cache=ekv,
+                    cache_pos=epos,
+                    prefill=False,
+                )
+                hb_new, new_ekvb = encode_l1_stream(
+                    params.encoder_l1_b,
+                    p,
+                    c,
+                    D_s,
+                    config.chunker_types[0],
+                    sh,
+                    rope_theta,
+                    kv_cache=ekvb,
+                    cache_pos=eposb,
+                    prefill=False,
+                )
+                h_new = jnp.concatenate([ha_new, hb_new], axis=-1)
+                new_eposb = eposb + 1
+                new_prev = prev_e
+
+            new_pref = converter_next_prefix(params.converters[0], h_new, R, D0_dec)
+            new_last, new_dkv = local_decoder_step(
+                params.decoders[0],
+                new_pref.reshape(B, R, D0_dec),
+                zero_dec_kv0,
+                0,
+                config.num_heads,
+                rope_theta,
+                prefill=True,
+            )
+            return (
+                jnp.zeros_like(p),
+                jnp.zeros((), dtype=jnp.int32),
+                new_pref,
+                new_ekv,
+                epos + 1,
+                new_ekvb,
+                new_eposb,
+                new_prev,
+                new_dkv,
+                jnp.asarray(R, dtype=jnp.int32),
+                new_last,
+                slen1 + 1,
+            )
+
+        dummy_arr = jnp.zeros((1,), dtype=dtype)
+        dummy_pos = jnp.zeros((), dtype=jnp.int32)
+        out_state = jax.lax.cond(
+            new_plen == c,
+            _chunk_done,
+            _step_only,
+            (
+                p0,
+                new_plen,
+                cache.prefixes[0],
+                cache.enc_kv[0],
+                cache.enc_pos[0],
+                cache.enc_kv_b if cache.enc_kv_b is not None else None,
+                cache.enc_pos_b if cache.enc_pos_b is not None else dummy_pos,
+                cache.prev_chunk_emb if cache.prev_chunk_emb is not None else dummy_arr,
+                cache.dec_kv[0],
+                cache.dec_pos[0],
+                cache.dec_last[0],
+                cache.stream_len[1],
+            ),
+        )
+        p_out, plen_out, pref_out, ekv_out, epos_out, ekvb_out, eposb_out, prev_out, dkv_out, dpos_out, dlast_out, slen1_out = out_state
+        return HierarchicalCache(
+            mode=cache.mode,
+            chunk_sizes=cache.chunk_sizes,
+            enc_kv=(ekv_out,),
+            enc_pos=(epos_out,),
+            prefixes=(pref_out,),
+            pending=(p_out,),
+            pending_len=(plen_out,),
+            dec_kv=(dkv_out,),
+            dec_pos=(dpos_out,),
+            dec_last=(dlast_out,),
+            stream_len=(new_slen0, slen1_out),
+            pending_dec0=pending_dec0,
+            enc_kv_b=ekvb_out if cache.enc_kv_b is not None else None,
+            enc_pos_b=eposb_out if cache.enc_pos_b is not None else None,
+            prev_chunk_emb=prev_out if cache.prev_chunk_emb is not None else None,
+        )
+
+    # Staggered L=1 step (3 static branches: regular token / mid-chunk Stream B / full-chunk Stream A)
+    assert params.encoder_l1_b is not None and params.converter_l1_mid is not None
+    assert cache.enc_kv_b is not None and cache.enc_pos_b is not None
+    assert cache.last_enc_a is not None and cache.last_enc_b is not None and cache.prev_chunk_emb is not None
+    half = c // 2
+    D_s = config.effective_l1_stream_dim
+    sh = config.effective_l1_stream_heads
+    R_mid = config.l1_mid_prefix_length
+
+    def _branch_step(args):
+        p, plen, pref, ekva, eposa, ekvb, eposb, la, lb, prev_e, dkv, dpos, _, slen1 = args
+        new_last, new_dkv = local_decoder_step(
+            params.decoders[0], dec_state, dkv, dpos, config.num_heads, rope_theta, prefill=False
+        )
+        return p, plen, pref, ekva, eposa, ekvb, eposb, la, lb, prev_e, new_dkv, dpos + 1, new_last, slen1
+
+    def _branch_mid(args):
+        p, plen, pref, ekva, eposa, ekvb, eposb, la, _, prev_e, dkv, dpos, _, slen1 = args
+        win_b = jnp.concatenate([prev_e, p[:, :half, :]], axis=1)
+        hb_new, new_ekvb = encode_l1_stream(
+            params.encoder_l1_b,
+            win_b,
+            c,
+            D_s,
+            config.chunker_types[0],
+            sh,
+            rope_theta,
+            kv_cache=ekvb,
+            cache_pos=eposb,
+            prefill=False,
+        )
+        pref_mid = linear(
+            params.converter_l1_mid.expand,
+            jnp.concatenate([la, hb_new], axis=-1),
+        ).reshape(B, R_mid, D0_dec)
+        seq_in = jnp.concatenate([dec_state, pref_mid], axis=1)
+        new_last, new_dkv = local_decoder_step(
+            params.decoders[0], seq_in, dkv, dpos, config.num_heads, rope_theta, prefill=False
+        )
+        return (
+            p,
+            plen,
+            pref,
+            ekva,
+            eposa,
+            new_ekvb,
+            eposb + 1,
+            la,
+            hb_new,
+            prev_e,
+            new_dkv,
+            dpos + 1 + R_mid,
+            new_last,
+            slen1,
+        )
+
+    def _branch_chunk(args):
+        p, _, _, ekva, eposa, ekvb, eposb, _, lb, _, _, _, _, slen1 = args
+        ha_new, new_ekva = encode_l1_stream(
+            params.encoder_levels[0],
+            p,
+            c,
+            D_s,
+            config.chunker_types[0],
+            sh,
+            rope_theta,
+            kv_cache=ekva,
+            cache_pos=eposa,
+            prefill=False,
+        )
+        new_prev = p[:, c - half : c, :]
+        new_pref = linear(
+            params.converters[0].expand,
+            jnp.concatenate([ha_new, lb], axis=-1),
+        ).reshape(B, 1, R, D0_dec)
+        new_last, new_dkv = local_decoder_step(
+            params.decoders[0],
+            new_pref.reshape(B, R, D0_dec),
+            zero_dec_kv0,
+            0,
+            config.num_heads,
+            rope_theta,
+            prefill=True,
+        )
+        return (
+            jnp.zeros_like(p),
+            jnp.zeros((), dtype=jnp.int32),
+            new_pref,
+            new_ekva,
+            eposa + 1,
+            ekvb,
+            eposb,
+            ha_new,
+            lb,
+            new_prev,
+            new_dkv,
+            jnp.asarray(R, dtype=jnp.int32),
+            new_last,
+            slen1 + 1,
+        )
+
+    branch_idx = jnp.where(new_plen == c, 2, jnp.where(new_plen == half, 1, 0))
+    init_state = (
+        p0,
+        new_plen,
+        cache.prefixes[0],
+        cache.enc_kv[0],
+        cache.enc_pos[0],
+        cache.enc_kv_b,
+        cache.enc_pos_b,
+        cache.last_enc_a,
+        cache.last_enc_b,
+        cache.prev_chunk_emb,
+        cache.dec_kv[0],
+        cache.dec_pos[0],
+        cache.dec_last[0],
+        cache.stream_len[1],
+    )
+    out_state = jax.lax.switch(branch_idx, (_branch_step, _branch_mid, _branch_chunk), init_state)
+    p_out, plen_out, pref_out, ekva_out, eposa_out, ekvb_out, eposb_out, la_out, lb_out, prev_out, dkv_out, dpos_out, dlast_out, slen1_out = out_state
+    return HierarchicalCache(
+        mode=cache.mode,
+        chunk_sizes=cache.chunk_sizes,
+        enc_kv=(ekva_out,),
+        enc_pos=(eposa_out,),
+        prefixes=(pref_out,),
+        pending=(p_out,),
+        pending_len=(plen_out,),
+        dec_kv=(dkv_out,),
+        dec_pos=(dpos_out,),
+        dec_last=(dlast_out,),
+        stream_len=(new_slen0, slen1_out),
+        pending_dec0=pending_dec0,
+        enc_kv_b=ekvb_out,
+        enc_pos_b=eposb_out,
+        last_enc_a=la_out,
+        last_enc_b=lb_out,
+        prev_chunk_emb=prev_out,
+    )
+
+
 def _advance_step(
     params: PhotonParams,
     config: PhotonConfig,
@@ -315,6 +842,8 @@ def _advance_step(
     token_ids: jax.Array,
 ) -> HierarchicalCache:
     """Absorb one token per batch row ([B] or [B, 1]) into the static cache."""
+    if config.l1_mode != "standard":
+        return _advance_step_l1_variant(params, config, cache, token_ids)
     if token_ids.ndim == 1:
         token_ids = token_ids[:, None]
     B = token_ids.shape[0]

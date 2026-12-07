@@ -15,6 +15,7 @@ from .nn import (
     NormParams,
     apply_norm,
     causal_block,
+    embedding_lookup,
     init_block,
     init_linear,
     init_norm,
@@ -75,6 +76,9 @@ class PhotonParams:
     embedder: jax.Array | None = None
     lm_head: jax.Array | None = None
     latent_feedback_blocks: tuple[BlockParams, ...] | None = None
+    encoder_l1_b: EncoderLevelParams | None = None
+    converter_l1_mid: ConverterParams | None = None
+    l1_left_pad: jax.Array | None = None
 
 
 @jax.tree_util.register_dataclass
@@ -127,25 +131,29 @@ def init_photon_params(
             ),
         )
 
-    encoder_levels = []
-    for l in range(L):
-        in_dim = config.encoder_hidden_sizes[l]
-        out_dim = config.encoder_hidden_sizes[l + 1]
-        c = config.chunk_sizes[l]
-        ctype = config.chunker_types[l]
+    def _build_enc_level(
+        in_dim: int,
+        out_dim: int,
+        eff_c: int,
+        ctype: str,
+        heads: int,
+        inter_size: int | None,
+        num_layers: int,
+        max_len: int,
+    ) -> EncoderLevelParams:
         if ctype == "pure_concat":
             chunker = ChunkerParams()
         elif ctype == "paper_concat":
             chunker = ChunkerParams(
-                pre_norm=init_norm(c * in_dim, config.block_type, dtype=dtype),
+                pre_norm=init_norm(eff_c * in_dim, config.block_type, dtype=dtype),
                 proj=init_linear(
-                    _next_key(), c * in_dim, out_dim, bias=True, std=std, dtype=dtype
+                    _next_key(), eff_c * in_dim, out_dim, bias=True, std=std, dtype=dtype
                 ),
             )
         elif ctype == "concat":
             chunker = ChunkerParams(
                 proj=init_linear(
-                    _next_key(), c * in_dim, out_dim, bias=True, std=std, dtype=dtype
+                    _next_key(), eff_c * in_dim, out_dim, bias=True, std=std, dtype=dtype
                 ),
                 norm=init_norm(out_dim, config.block_type, dtype=dtype),
             )
@@ -179,34 +187,89 @@ def init_photon_params(
             pos_l = (
                 jax.random.normal(
                     _next_key(),
-                    (config.max_stream_length(l + 1), out_dim),
+                    (max_len, out_dim),
                     dtype=jnp.float32,
                 )
                 * std
             ).astype(dtype)
 
-        blk_keys = jax.random.split(_next_key(), config.encoder_layers[l])
+        blk_keys = jax.random.split(_next_key(), num_layers)
         blocks = tuple(
             init_block(
                 bk,
                 out_dim,
-                config.num_heads,
+                heads,
                 config.mlp_ratio,
                 config.block_type,
-                config.intermediate_size,
+                inter_size,
                 std=std,
                 dtype=dtype,
             )
             for bk in blk_keys
         )
-        encoder_levels.append(
-            EncoderLevelParams(
-                chunker=chunker,
-                blocks=blocks,
-                final_norm=init_norm(out_dim, config.block_type, dtype=dtype),
-                pos=pos_l,
-            )
+        return EncoderLevelParams(
+            chunker=chunker,
+            blocks=blocks,
+            final_norm=init_norm(out_dim, config.block_type, dtype=dtype),
+            pos=pos_l,
         )
+
+    encoder_levels = []
+    encoder_l1_b = None
+    l1_left_pad = None
+    for l in range(L):
+        in_dim = config.encoder_hidden_sizes[l]
+        c = config.chunk_sizes[l]
+        ctype = config.chunker_types[l]
+        if l == 0 and config.l1_mode in ("dual_same_phase", "staggered"):
+            out_dim = config.effective_l1_stream_dim
+            heads = config.effective_l1_stream_heads
+            inter_size = config.effective_l1_stream_intermediate
+            eff_c = c
+            max_len = config.max_stream_length(1) + 2
+            encoder_levels.append(
+                _build_enc_level(
+                    in_dim, out_dim, eff_c, ctype, heads, inter_size, config.encoder_layers[0], max_len
+                )
+            )
+            encoder_l1_b = _build_enc_level(
+                in_dim, out_dim, eff_c, ctype, heads, inter_size, config.encoder_layers[0], max_len
+            )
+            if config.l1_mode == "staggered":
+                l1_left_pad = (
+                    jax.random.normal(_next_key(), (1, c // 2, in_dim), dtype=jnp.float32) * std
+                ).astype(dtype)
+        elif l == 0 and config.l1_mode == "overlap_2c":
+            out_dim = config.encoder_hidden_sizes[1]
+            encoder_levels.append(
+                _build_enc_level(
+                    in_dim,
+                    out_dim,
+                    2 * c,
+                    ctype,
+                    config.num_heads,
+                    config.intermediate_size,
+                    config.encoder_layers[0],
+                    config.max_stream_length(1) + 2,
+                )
+            )
+            l1_left_pad = (
+                jax.random.normal(_next_key(), (1, c, in_dim), dtype=jnp.float32) * std
+            ).astype(dtype)
+        else:
+            out_dim = config.encoder_hidden_sizes[l + 1]
+            encoder_levels.append(
+                _build_enc_level(
+                    in_dim,
+                    out_dim,
+                    c,
+                    ctype,
+                    config.num_heads,
+                    config.intermediate_size,
+                    config.encoder_layers[l],
+                    config.max_stream_length(l + 1),
+                )
+            )
 
     converters = []
     decoders = []
@@ -231,7 +294,7 @@ def init_photon_params(
             )
         )
 
-        num_slots = prefix_len + config.chunk_sizes[l] - 1
+        num_slots = config.decoder_chunk_slots(l)
         dec_pos = None
         if config.block_type != "llama":
             dec_pos = (
@@ -328,6 +391,22 @@ def init_photon_params(
             fb_blocks.append(replace(blk, attn=attn_scaled, mlp=mlp_scaled))
         latent_feedback_blocks = tuple(fb_blocks)
 
+    converter_l1_mid = None
+    if config.l1_mode == "staggered":
+        parent_dim = config.decoder_hidden_sizes[1]
+        child_dim = config.decoder_hidden_sizes[0]
+        converter_l1_mid = ConverterParams(
+            start_latent=jnp.zeros((1, 1, parent_dim), dtype=dtype),
+            expand=init_linear(
+                _next_key(),
+                parent_dim,
+                config.l1_mid_prefix_length * child_dim,
+                bias=True,
+                std=std,
+                dtype=dtype,
+            ),
+        )
+
     return PhotonParams(
         embed=embed,
         encoder_levels=tuple(encoder_levels),
@@ -336,13 +415,16 @@ def init_photon_params(
         embedder=embedder,
         lm_head=lm_head,
         latent_feedback_blocks=latent_feedback_blocks,
+        encoder_l1_b=encoder_l1_b,
+        converter_l1_mid=converter_l1_mid,
+        l1_left_pad=l1_left_pad,
     )
 
 
 def embed_tokens(
     params: PhotonParams, input_ids: jax.Array, offset: int | jax.Array = 0
 ) -> jax.Array:
-    x = params.embed.tok[input_ids]
+    x = embedding_lookup(params.embed.tok, input_ids)
     return embed_from_embeds(params, x, offset=offset)
 
 
@@ -366,7 +448,7 @@ def dec_token_states(
 ) -> jax.Array:
     if params.embedder is None:
         return token_states
-    return params.embedder[input_ids]
+    return embedding_lookup(params.embedder, input_ids)
 
 
 def apply_lm_head(params: PhotonParams, states: jax.Array) -> jax.Array:
@@ -627,6 +709,381 @@ def cosine_distance(x_hat: jax.Array, x: jax.Array) -> jax.Array:
     return 1.0 - num / denom
 
 
+def encode_l1_stream(
+    params: EncoderLevelParams,
+    x: jax.Array,
+    chunk_size: int,
+    out_dim: int,
+    chunker_type: str,
+    num_heads: int,
+    rope_theta: float | None,
+    *,
+    kv_cache: tuple[tuple[jax.Array, jax.Array], ...] | None = None,
+    cache_pos: int | jax.Array = 0,
+    prefill: bool = False,
+    attn_backend: str = "auto",
+) -> jax.Array | tuple[jax.Array, tuple[tuple[jax.Array, jax.Array], ...]]:
+    """Run one encoder stream over fixed-stride chunks of size ``chunk_size``."""
+    T = x.shape[1]
+    M = T // chunk_size
+    if M == 0:
+        empty = jnp.zeros((x.shape[0], 0, out_dim), dtype=x.dtype)
+        if kv_cache is not None:
+            return empty, kv_cache
+        return empty
+    h = apply_chunker(params.chunker, x[:, : M * chunk_size, :], chunk_size, chunker_type, num_heads)
+    if params.pos is not None:
+        pos_offset = 0 if (kv_cache is None or prefill) else cache_pos
+        pos_emb = jax.lax.dynamic_slice(params.pos, (pos_offset, 0), (M, out_dim))
+        h = h + pos_emb[None, :, :]
+    if kv_cache is None:
+        for blk in params.blocks:
+            h = causal_block(blk, h, num_heads, rope_theta, attn_backend=attn_backend)
+        return apply_norm(params.final_norm, h)
+    new_kvs = []
+    for i, blk in enumerate(params.blocks):
+        h, new_kv = causal_block(
+            blk,
+            h,
+            num_heads,
+            rope_theta,
+            kv_cache=kv_cache[i],
+            cache_pos=cache_pos,
+            prefill=prefill,
+            attn_backend=attn_backend,
+        )
+        new_kvs.append(new_kv)
+    return apply_norm(params.final_norm, h), tuple(new_kvs)
+
+
+def _overlap_2c_windows(
+    x: jax.Array, left_pad: jax.Array, chunk_size: int
+) -> jax.Array:
+    """Build flattened causal [2*C] overlapping windows for every complete stride-C chunk."""
+    B, T, D = x.shape
+    M = T // chunk_size
+    if M == 0:
+        return jnp.zeros((B, 0, D), dtype=x.dtype)
+    pad_b = jnp.broadcast_to(left_pad, (B, chunk_size, D))
+    x_ext = jnp.concatenate([pad_b, x[:, : M * chunk_size, :]], axis=1)  # [(M+1)*C, D]
+    chunks = x_ext.reshape(B, M + 1, chunk_size, D)
+    win = jnp.concatenate([chunks[:, :M, :, :], chunks[:, 1 : M + 1, :, :]], axis=2)  # [B, M, 2C, D]
+    return win.reshape(B, M * 2 * chunk_size, D)
+
+
+def _staggered_decoder_forward(
+    dec_params: DecoderParams,
+    children: jax.Array,
+    pref_start: jax.Array,
+    pref_mid: jax.Array,
+    chunk_size: int,
+    prefix_start_len: int,
+    prefix_mid_len: int,
+    num_heads: int,
+    rope_theta: float | None,
+    attn_backend: str = "auto",
+) -> jax.Array:
+    B, T, D = children.shape
+    if T == 0:
+        return children
+    half = chunk_size // 2
+    G = pref_start.shape[1]
+    pad = G * chunk_size - T
+    if pad:
+        children = jnp.pad(children, ((0, 0), (0, pad), (0, 0)))
+    chunks = children.reshape(B, G, chunk_size, D)
+    seq = jnp.concatenate(
+        [
+            pref_start,
+            chunks[:, :, :half, :],
+            pref_mid,
+            chunks[:, :, half : chunk_size - 1, :],
+        ],
+        axis=2,
+    )
+    num_slots = prefix_start_len + prefix_mid_len + chunk_size - 1
+    h = _decoder_run(
+        dec_params,
+        seq.reshape(B * G, num_slots, D),
+        num_heads,
+        rope_theta,
+        attn_backend=attn_backend,
+    )
+    read_idx = [prefix_start_len - 1 + j for j in range(half)] + [
+        prefix_start_len + half + prefix_mid_len - 1 + j for j in range(chunk_size - half)
+    ]
+    recon = h[:, read_idx, :].reshape(B, G * chunk_size, D)
+    return recon[:, :T, :]
+
+
+def _photon_forward_l1_variant(
+    params: PhotonParams,
+    config: PhotonConfig,
+    input_ids: jax.Array | None,
+    enc_kv_caches: tuple[tuple[tuple[jax.Array, jax.Array], ...] | None, ...] | None = None,
+    attn_backend: str = "auto",
+    inputs_embeds: jax.Array | None = None,
+    compute_rec_loss: bool = True,
+):
+    c = config.chunk_sizes[0]
+    B = input_ids.shape[0] if input_ids is not None else inputs_embeds.shape[0]
+    rope_theta = config.rope_theta if config.block_type == "llama" else None
+    x0 = (
+        embed_tokens(params, input_ids)
+        if inputs_embeds is None
+        else embed_from_embeds(params, inputs_embeds)
+    )
+    dec_teacher0 = dec_token_states(params, input_ids, x0)
+    T = x0.shape[1]
+    R = config.converter_prefix_lengths[0]
+    D_dec = config.decoder_hidden_sizes[0]
+    kv0_in = None if enc_kv_caches is None else enc_kv_caches[0]
+
+    if config.l1_mode in ("overlap_2c", "dual_same_phase"):
+        if config.l1_mode == "overlap_2c":
+            assert params.l1_left_pad is not None
+            enc_in = _overlap_2c_windows(x0, params.l1_left_pad, c)
+            enc_res = encode_l1_stream(
+                params.encoder_levels[0],
+                enc_in,
+                2 * c,
+                config.encoder_hidden_sizes[1],
+                config.chunker_types[0],
+                config.num_heads,
+                rope_theta,
+                kv_cache=kv0_in,
+                cache_pos=0,
+                prefill=kv0_in is not None,
+                attn_backend=attn_backend,
+            )
+            if kv0_in is not None:
+                h1, new_kv0 = enc_res
+            else:
+                h1, new_kv0 = enc_res, None
+        else:
+            assert params.encoder_l1_b is not None
+            D_s = config.effective_l1_stream_dim
+            sh = config.effective_l1_stream_heads
+            ha_res = encode_l1_stream(
+                params.encoder_levels[0],
+                x0,
+                c,
+                D_s,
+                config.chunker_types[0],
+                sh,
+                rope_theta,
+                kv_cache=kv0_in,
+                cache_pos=0,
+                prefill=kv0_in is not None,
+                attn_backend=attn_backend,
+            )
+            hb_res = encode_l1_stream(
+                params.encoder_l1_b,
+                x0,
+                c,
+                D_s,
+                config.chunker_types[0],
+                sh,
+                rope_theta,
+                attn_backend=attn_backend,
+            )
+            if kv0_in is not None:
+                ha, new_kv0 = ha_res
+            else:
+                ha, new_kv0 = ha_res, None
+            h1 = jnp.concatenate([ha, hb_res], axis=-1)
+
+        num_chunks = (T + c - 1) // c
+        prefix0 = converter_forward(
+            params.converters[0], h1, R, D_dec, num_chunks=num_chunks
+        )
+        recon0 = local_decoder_forward(
+            params.decoders[0],
+            dec_teacher0,
+            prefix0,
+            c,
+            R,
+            config.num_heads,
+            rope_theta,
+            attn_backend=attn_backend,
+        )
+        g0 = T // c
+        if g0 == 0:
+            pref_last = converter_forward(
+                params.converters[0], h1[:, :0, :], R, D_dec, num_chunks=1
+            )
+        else:
+            pref_last = converter_next_prefix(params.converters[0], h1, R, D_dec)
+        rem = T % c
+        if rem > 0:
+            next_state = local_decoder_predict_next(
+                params.decoders[0],
+                prefix0[:, -1:, :, :],
+                dec_teacher0[:, T - rem :, :],
+                R,
+                config.num_heads,
+                rope_theta,
+                attn_backend=attn_backend,
+            )
+        else:
+            next_state = local_decoder_predict_next(
+                params.decoders[0],
+                pref_last,
+                dec_teacher0[:, T:, :],
+                R,
+                config.num_heads,
+                rope_theta,
+                attn_backend=attn_backend,
+            )
+        rec0 = (
+            jnp.mean(cosine_distance(recon0, dec_teacher0))
+            if (compute_rec_loss and T > 0)
+            else jnp.zeros((), dtype=jnp.float32)
+        )
+        hf_states = jnp.concatenate([recon0[:, 1:, :], next_state], axis=1)
+        logits = apply_lm_head(params, hf_states)
+        out = PhotonOutput(
+            logits=logits,
+            last_hidden_state=recon0,
+            next_state=next_state,
+            recursive_loss=rec0,
+            rec_losses=(rec0,),
+            encoder_streams=(x0, h1),
+            reconstructions=(recon0,),
+        )
+        return out, dec_teacher0, (pref_last,), (new_kv0,)
+
+    # Staggered L=1: Stream A on 0 mod C, Stream B on (C/2) mod C
+    assert params.encoder_l1_b is not None and params.converter_l1_mid is not None and params.l1_left_pad is not None
+    half = c // 2
+    D_s = config.effective_l1_stream_dim
+    sh = config.effective_l1_stream_heads
+    R_mid = config.l1_mid_prefix_length
+
+    ha_res = encode_l1_stream(
+        params.encoder_levels[0],
+        x0,
+        c,
+        D_s,
+        config.chunker_types[0],
+        sh,
+        rope_theta,
+        kv_cache=kv0_in,
+        cache_pos=0,
+        prefill=kv0_in is not None,
+        attn_backend=attn_backend,
+    )
+    if kv0_in is not None:
+        ha, new_kv0 = ha_res
+    else:
+        ha, new_kv0 = ha_res, None
+
+    pad_b = jnp.broadcast_to(params.l1_left_pad, (B, half, x0.shape[-1]))
+    x_b = jnp.concatenate([pad_b, x0], axis=1)
+    hb = encode_l1_stream(
+        params.encoder_l1_b,
+        x_b,
+        c,
+        D_s,
+        config.chunker_types[0],
+        sh,
+        rope_theta,
+        attn_backend=attn_backend,
+    )
+
+    start_ab = jnp.broadcast_to(params.converters[0].start_latent, (B, 1, 2 * D_s))
+    start_a, start_b = jnp.split(start_ab, 2, axis=-1)
+    ha_ext = jnp.concatenate([start_a, ha], axis=1)  # len = (T // c) + 1
+    hb_ext = jnp.concatenate([start_b, hb], axis=1)  # len = ((T + half) // c) + 1
+
+    G = (T + c - 1) // c
+    parent_start = jnp.concatenate([ha_ext[:, :G, :], hb_ext[:, :G, :]], axis=-1)
+    pref_start = linear(params.converters[0].expand, parent_start).reshape(B, G, R, D_dec)
+
+    if hb_ext.shape[1] < G + 1:
+        hb_ext_pad = jnp.concatenate(
+            [hb_ext, jnp.zeros((B, (G + 1) - hb_ext.shape[1], D_s), dtype=hb_ext.dtype)],
+            axis=1,
+        )
+    else:
+        hb_ext_pad = hb_ext
+    parent_mid = jnp.concatenate([ha_ext[:, :G, :], hb_ext_pad[:, 1 : G + 1, :]], axis=-1)
+    pref_mid = linear(params.converter_l1_mid.expand, parent_mid).reshape(B, G, R_mid, D_dec)
+
+    recon0 = _staggered_decoder_forward(
+        params.decoders[0],
+        dec_teacher0,
+        pref_start,
+        pref_mid,
+        c,
+        R,
+        R_mid,
+        config.num_heads,
+        rope_theta,
+        attn_backend=attn_backend,
+    )
+
+    g0 = T // c
+    rem = T % c
+    pref_last = linear(
+        params.converters[0].expand,
+        jnp.concatenate([ha_ext[:, g0 : g0 + 1, :], hb_ext[:, g0 : g0 + 1, :]], axis=-1),
+    ).reshape(B, 1, R, D_dec)
+
+    if rem == 0:
+        next_state = local_decoder_predict_next(
+            params.decoders[0],
+            pref_last,
+            dec_teacher0[:, T:, :],
+            R,
+            config.num_heads,
+            rope_theta,
+            attn_backend=attn_backend,
+        )
+    elif rem < half:
+        next_state = local_decoder_predict_next(
+            params.decoders[0],
+            pref_start[:, -1:, :, :],
+            dec_teacher0[:, T - rem :, :],
+            R,
+            config.num_heads,
+            rope_theta,
+            attn_backend=attn_backend,
+        )
+    else:
+        seq_next = jnp.concatenate(
+            [
+                pref_start[:, -1, :, :],
+                dec_teacher0[:, g0 * c : g0 * c + half, :],
+                pref_mid[:, -1, :, :],
+                dec_teacher0[:, g0 * c + half : T, :],
+            ],
+            axis=1,
+        )
+        next_state = _decoder_run(
+            params.decoders[0], seq_next, config.num_heads, rope_theta, attn_backend=attn_backend
+        )[:, -1:, :]
+
+    rec0 = (
+        jnp.mean(cosine_distance(recon0, dec_teacher0))
+        if (compute_rec_loss and T > 0)
+        else jnp.zeros((), dtype=jnp.float32)
+    )
+    hf_states = jnp.concatenate([recon0[:, 1:, :], next_state], axis=1)
+    logits = apply_lm_head(params, hf_states)
+    streams_cat = jnp.concatenate([ha, hb[:, : ha.shape[1], :]], axis=-1) if ha.shape[1] <= hb.shape[1] else jnp.concatenate([ha[:, : hb.shape[1], :], hb], axis=-1)
+    out = PhotonOutput(
+        logits=logits,
+        last_hidden_state=recon0,
+        next_state=next_state,
+        recursive_loss=rec0,
+        rec_losses=(rec0,),
+        encoder_streams=(x0, streams_cat),
+        reconstructions=(recon0,),
+    )
+    return out, dec_teacher0, (pref_last,), (new_kv0,)
+
+
 def _photon_forward_core(
     params: PhotonParams,
     config: PhotonConfig,
@@ -634,12 +1091,23 @@ def _photon_forward_core(
     enc_kv_caches: tuple[tuple[tuple[jax.Array, jax.Array], ...] | None, ...] | None = None,
     attn_backend: str = "auto",
     inputs_embeds: jax.Array | None = None,
+    compute_rec_loss: bool = True,
 ):
     if (input_ids is None) == (inputs_embeds is None):
         raise ValueError("specify exactly one of input_ids or inputs_embeds")
     if inputs_embeds is not None and config.needs_decoder_embedder:
         raise ValueError(
             "inputs_embeds-only forward is unavailable for asymmetric PHOTON configs"
+        )
+    if config.l1_mode != "standard":
+        return _photon_forward_l1_variant(
+            params,
+            config,
+            input_ids,
+            enc_kv_caches=enc_kv_caches,
+            attn_backend=attn_backend,
+            inputs_embeds=inputs_embeds,
+            compute_rec_loss=compute_rec_loss,
         )
     L = config.num_levels
     rope_theta = config.rope_theta if config.block_type == "llama" else None
@@ -794,6 +1262,9 @@ def _photon_forward_core(
 
     rec_losses = []
     for l in range(L):
+        if not compute_rec_loss:
+            rec_losses.append(jnp.zeros((), dtype=jnp.float32))
+            continue
         x = streams[l] if l > 0 else dec_teacher0
         xh = recons[l]
         if x.shape[1] == 0:
@@ -1027,6 +1498,7 @@ def photon_forward(
     attn_backend: str = "auto",
     *,
     inputs_embeds: jax.Array | None = None,
+    compute_rec_loss: bool = True,
 ) -> PhotonOutput:
     out, _, _, _ = _photon_forward_core(
         params,
@@ -1035,6 +1507,7 @@ def photon_forward(
         enc_kv_caches=None,
         attn_backend=attn_backend,
         inputs_embeds=inputs_embeds,
+        compute_rec_loss=compute_rec_loss,
     )
     return out
 

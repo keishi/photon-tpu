@@ -1,7 +1,7 @@
 """Native JAX/XLA implementation of Fujitsu PHOTON (arXiv:2512.20687) for TPU."""
 
 from .cache import HierarchicalCache, VanillaKVCache, memory_report
-from .config import CONVERTER_ALIGNMENTS, FEEDBACK_MODES, PhotonConfig, VanillaConfig
+from .config import CONVERTER_ALIGNMENTS, FEEDBACK_MODES, L1_MODES, PhotonConfig, VanillaConfig
 from .generate import (
     hierarchical_prefill,
     next_token_logits,
@@ -43,6 +43,7 @@ from .weights import (
 __all__ = [
     "CONVERTER_ALIGNMENTS",
     "FEEDBACK_MODES",
+    "L1_MODES",
     "HARDWARE_PROFILES",
     "HardwareProfile",
     "HierarchicalCache",

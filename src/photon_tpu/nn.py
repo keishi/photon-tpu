@@ -233,6 +233,7 @@ def _xla_causal_attention(
     v: jax.Array,
     *,
     is_causal: bool = True,
+    window_size: int | None = None,
 ) -> jax.Array:
     """Dense XLA causal attention: q, k, v [B, H, S, D] -> [B, H, S, D]."""
     head_dim = q.shape[-1]
@@ -242,8 +243,12 @@ def _xla_causal_attention(
     ) * scale
     sq, sk = q.shape[2], k.shape[2]
     if is_causal and sq > 1:
-        mask = jnp.tril(jnp.ones((sq, sk), dtype=jnp.bool_))[None, None, :, :]
-        scores = jnp.where(mask, scores, -1e30)
+        q_idx = jnp.arange(sq, dtype=jnp.int32)[:, None]
+        k_idx = jnp.arange(sk, dtype=jnp.int32)[None, :]
+        mask = k_idx <= q_idx
+        if window_size is not None:
+            mask = mask & (k_idx > (q_idx - window_size))
+        scores = jnp.where(mask[None, None, :, :], scores, -1e30)
     weights = jax.nn.softmax(scores, axis=-1).astype(q.dtype)
     return jnp.einsum("bhst,bhtd->bhsd", weights, v)
 
@@ -255,6 +260,7 @@ def _chunked_xla_causal_attention(
     *,
     block_q: int = 256,
     block_kv: int = 512,
+    window_size: int | None = None,
 ) -> jax.Array:
     """O(S)-memory FlashAttention-2 in pure XLA via online softmax jax.lax.scan.
 
@@ -295,7 +301,10 @@ def _chunked_xla_causal_attention(
 
             def _compute(_):
                 kv_pos = kv_start + kv_rel
-                mask = ((kv_pos <= q_pos) & (kv_pos < S))[None, None, :, :]
+                mask = (kv_pos <= q_pos) & (kv_pos < S)
+                if window_size is not None:
+                    mask = mask & (kv_pos > (q_pos - window_size))
+                mask = mask[None, None, :, :]
                 scores = (
                     jnp.einsum("bhqd,bhkd->bhqk", q_blk_f32, k_blk.astype(jnp.float32))
                     * scale
@@ -311,7 +320,10 @@ def _chunked_xla_causal_attention(
                 )
                 return (m_new, l_new, acc_new)
 
-            return jax.lax.cond(kv_start <= q_end, _compute, lambda _: carry, None), None
+            in_window = kv_start <= q_end
+            if window_size is not None:
+                in_window = in_window & ((kv_start + block_kv - 1) > (q_start - window_size))
+            return jax.lax.cond(in_window, _compute, lambda _: carry, None), None
 
         (m_f, l_f, acc_f), _ = jax.lax.scan(
             _kv_step,
@@ -394,6 +406,7 @@ def causal_attention(
     cache_pos: int | jax.Array = 0,
     prefill: bool = False,
     attn_backend: str = "auto",
+    window_size: int | None = None,
 ) -> jax.Array | tuple[jax.Array, tuple[jax.Array, jax.Array]]:
     """Causal multi-head self-attention with BNTD [B, H, max_len, D] static KV cache."""
     B, S, D = x.shape
@@ -411,6 +424,10 @@ def causal_attention(
         k = apply_rope(k, cos, sin)
 
     def _run_prefill_attn() -> jax.Array:
+        if window_size is not None:
+            if S >= 1024:
+                return _chunked_xla_causal_attention(q, k, v, window_size=window_size)
+            return _xla_causal_attention(q, k, v, is_causal=True, window_size=window_size)
         resolved = _resolve_attn_backend(attn_backend, S, x.dtype)
         if resolved == "pallas":
             return _pallas_causal_attention(q, k, v)
@@ -445,8 +462,10 @@ def causal_attention(
     ) * scale
     kv_idx = jnp.arange(max_len, dtype=jnp.int32)[None, :]
     q_idx = jnp.asarray(cache_pos, dtype=jnp.int32) + jnp.arange(S, dtype=jnp.int32)[:, None]
-    mask = (kv_idx <= q_idx)[None, None, :, :]
-    scores = jnp.where(mask, scores, -1e30)
+    mask = kv_idx <= q_idx
+    if window_size is not None:
+        mask = mask & (kv_idx > (q_idx - window_size))
+    scores = jnp.where(mask[None, None, :, :], scores, -1e30)
     weights = jax.nn.softmax(scores, axis=-1).astype(x.dtype)
     attn_out = jnp.einsum("bhst,bhtd->bhsd", weights, new_v_buf)
     attn_out = jnp.transpose(attn_out, (0, 2, 1, 3)).reshape(B, S, D)
@@ -471,6 +490,7 @@ def causal_block(
     cache_pos: int | jax.Array = 0,
     prefill: bool = False,
     attn_backend: str = "auto",
+    window_size: int | None = None,
 ) -> jax.Array | tuple[jax.Array, tuple[jax.Array, jax.Array]]:
     normed1 = apply_norm(params.ln1, x)
     if kv_cache is None:
@@ -480,6 +500,7 @@ def causal_block(
             num_heads,
             rope_theta,
             attn_backend=attn_backend,
+            window_size=window_size,
         )
         x = x + attn_out
         x = x + apply_mlp(params.mlp, apply_norm(params.ln2, x))
@@ -494,7 +515,46 @@ def causal_block(
         cache_pos=cache_pos,
         prefill=prefill,
         attn_backend=attn_backend,
+        window_size=window_size,
     )
     x = x + attn_out
     x = x + apply_mlp(params.mlp, apply_norm(params.ln2, x))
     return x, new_kv
+
+
+def embedding_lookup(
+    table: jax.Array,
+    idx: jax.Array,
+    *,
+    max_onehot_vocab: int = 8192,
+    max_onehot_elems: int = 268_435_456,
+) -> jax.Array:
+    """Embedding gather with Tensor-Core GEMM backward to avoid BF16 atomicCAS contention.
+
+    Forward stays a zero-overhead `table[idx]` gather. For small/medium vocabularies
+    (e.g. UTF-8 V=264, BPE V=4096), backward computes `one_hot(idx)^T @ g` in FP32
+    accumulation instead of serialized scatter_add atomics on hot tokens.
+    """
+    vocab_size = int(table.shape[0])
+    if vocab_size > max_onehot_vocab or int(idx.size) * vocab_size > max_onehot_elems:
+        return table[idx]
+    table_dtype = table.dtype
+
+    @jax.custom_vjp
+    def _lookup(w: jax.Array, ids: jax.Array) -> jax.Array:
+        return w[ids]
+
+    def _fwd(w: jax.Array, ids: jax.Array):
+        return w[ids], ids
+
+    def _bwd(ids: jax.Array, g: jax.Array):
+        oh = jax.nn.one_hot(ids, vocab_size, dtype=g.dtype)
+        dw = jnp.matmul(
+            oh.reshape((-1, vocab_size)).T,
+            g.reshape((-1, g.shape[-1])),
+            preferred_element_type=jnp.float32,
+        ).astype(table_dtype)
+        return dw, None
+
+    _lookup.defvjp(_fwd, _bwd)
+    return _lookup(table, idx)

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import queue
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -246,12 +248,24 @@ def prepare_tinystories(
 
 
 class TokenDataset:
-    """Deterministic uint16 memmap dataset returning identical (x, y) per step."""
+    """Deterministic uint16 memmap (or RAM-preloaded) dataset returning identical (x, y) per step."""
 
-    def __init__(self, bin_path: Path | str, seq_len: int, seed: int = 1337):
+    def __init__(
+        self,
+        bin_path: Path | str,
+        seq_len: int,
+        seed: int = 1337,
+        preload_ram: bool | None = None,
+    ):
         self.bin_path = Path(bin_path)
         self.seq_len = int(seq_len)
-        self.data = np.memmap(self.bin_path, dtype=np.uint16, mode="r")
+        if preload_ram is None:
+            preload_ram = self.bin_path.stat().st_size <= 2 * 1024**3
+        self.preloaded_ram = bool(preload_ram)
+        if self.preloaded_ram:
+            self.data = np.fromfile(self.bin_path, dtype=np.uint16)
+        else:
+            self.data = np.memmap(self.bin_path, dtype=np.uint16, mode="r")
         if len(self.data) < self.seq_len + 1:
             raise ValueError(
                 f"{self.bin_path} has only {len(self.data)} tokens, need >= {self.seq_len + 1}"
@@ -265,6 +279,81 @@ class TokenDataset:
         """Return deterministic (x, y) int32 arrays of shape (batch_size, seq_len)."""
         idx = (np.arange(batch_size, dtype=np.int64) + step * batch_size) % self.num_sequences
         starts = self.perm_offsets[idx]
-        pos = starts[:, None] + np.arange(self.seq_len + 1, dtype=np.int64)[None, :]
-        seqs = self.data[pos].astype(np.int32)
+        span = self.seq_len + 1
+        seqs = np.empty((batch_size, span), dtype=np.int32)
+        for i, st in enumerate(starts):
+            s = int(st)
+            seqs[i] = self.data[s : s + span]
         return seqs[:, :-1], seqs[:, 1:]
+
+
+class PrefetchBatchIterator:
+    """Single-thread bounded prefetch queue yielding pre-reshaped host batches."""
+
+    def __init__(
+        self,
+        dataset: TokenDataset,
+        *,
+        start_step: int,
+        end_step: int,
+        batch_size: int,
+        grad_accum: int,
+        maxsize: int = 4,
+    ) -> None:
+        self._dataset = dataset
+        self._start_step = int(start_step)
+        self._end_step = int(end_step)
+        self._batch_size = int(batch_size)
+        self._grad_accum = int(grad_accum)
+        self._micro_batch = self._batch_size // self._grad_accum
+        self._seq_len = dataset.seq_len
+        self._queue: queue.Queue = queue.Queue(maxsize=maxsize)
+        self._stop = threading.Event()
+        self._sentinel = object()
+        self._thread = threading.Thread(target=self._worker, daemon=True)
+        self._thread.start()
+
+    def _worker(self) -> None:
+        try:
+            for step in range(self._start_step, self._end_step):
+                if self._stop.is_set():
+                    break
+                xb, yb = self._dataset.get_batch(step, self._batch_size)
+                item = (
+                    step,
+                    xb.reshape(self._grad_accum, self._micro_batch, self._seq_len),
+                    yb.reshape(self._grad_accum, self._micro_batch, self._seq_len),
+                )
+                while not self._stop.is_set():
+                    try:
+                        self._queue.put(item, timeout=0.05)
+                        break
+                    except queue.Full:
+                        continue
+        except BaseException as exc:
+            self._queue.put(exc)
+        finally:
+            while True:
+                try:
+                    self._queue.put(self._sentinel, timeout=0.05)
+                    break
+                except queue.Full:
+                    if self._stop.is_set():
+                        break
+
+    def next_batch(self):
+        item = self._queue.get()
+        if item is self._sentinel:
+            raise StopIteration
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    def close(self) -> None:
+        self._stop.set()
+        while not self._queue.empty():
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        self._thread.join(timeout=2.0)

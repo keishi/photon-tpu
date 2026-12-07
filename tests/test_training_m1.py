@@ -21,6 +21,7 @@ from photon_tpu import (
     photon_forward,
     photon_forward_recgen_train,
 )
+from photon_tpu.nn import embedding_lookup
 from training.checkpoint import load_checkpoint, save_checkpoint
 from training.data import prepare_tinystories
 from training.optim import adamw_update, clip_by_global_norm, cosine_warmup_lr, init_adamw
@@ -429,3 +430,40 @@ def test_train_notebook_valid():
     assert "--resume" in full_src
     assert "evaluate_run" in full_src
     assert "format_m1_comparison_table" in full_src
+
+
+def test_embedding_lookup_skewed_grad_and_fallback():
+    vocab_size, dim = 264, 32
+    rng = np.random.default_rng(7)
+    # Heavily skewed indices mimicking UTF-8 multibyte prefixes (e.g. 0xE3=227, 0x81=129)
+    idx_np = rng.choice([227, 129, 0, 17, 250], size=(4, 64), p=[0.45, 0.30, 0.15, 0.05, 0.05]).astype(
+        np.int32
+    )
+    idx = jnp.asarray(idx_np)
+    w_f32 = jax.random.normal(jax.random.PRNGKey(11), (vocab_size, dim), dtype=jnp.float32)
+    dy_f32 = jax.random.normal(jax.random.PRNGKey(12), (4, 64, dim), dtype=jnp.float32)
+
+    np.testing.assert_array_equal(
+        np.asarray(embedding_lookup(w_f32, idx)), np.asarray(w_f32[idx])
+    )
+
+    grad_ref = jax.grad(lambda w: jnp.sum(w[idx] * dy_f32))(w_f32)
+    grad_f32 = jax.grad(lambda w: jnp.sum(embedding_lookup(w, idx) * dy_f32))(w_f32)
+    np.testing.assert_allclose(np.asarray(grad_f32), np.asarray(grad_ref), atol=1e-4, rtol=1e-5)
+
+    w_bf16 = w_f32.astype(jnp.bfloat16)
+    dy_bf16 = dy_f32.astype(jnp.bfloat16)
+    grad_bf16 = jax.grad(lambda w: jnp.sum(embedding_lookup(w, idx) * dy_bf16))(w_bf16).astype(
+        jnp.float32
+    )
+    rel_diff = float(jnp.linalg.norm(grad_bf16 - grad_ref) / jnp.linalg.norm(grad_ref))
+    assert grad_bf16.dtype == jnp.float32
+    assert rel_diff < 1e-2
+
+    # Fallback path when vocab exceeds max_onehot_vocab
+    grad_fallback = jax.grad(
+        lambda w: jnp.sum(embedding_lookup(w, idx, max_onehot_vocab=16) * dy_f32)
+    )(w_f32)
+    np.testing.assert_allclose(
+        np.asarray(grad_fallback), np.asarray(grad_ref), atol=1e-5, rtol=1e-5
+    )

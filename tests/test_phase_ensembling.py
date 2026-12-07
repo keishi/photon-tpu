@@ -36,6 +36,7 @@ def test_exact_probability_averaging_and_oracle():
     expected_oracle_stag = 0.5 * (-math.log(0.5) - math.log(0.4))
     assert math.isclose(k2_stag["ensemble_nll"], expected_ens_stag, rel_tol=1e-9, abs_tol=1e-12)
     assert math.isclose(k2_stag["per_token_oracle_nll"], expected_oracle_stag, rel_tol=1e-9, abs_tol=1e-12)
+    assert math.isclose(k2_stag["best_single_phase_nll"], 0.5 * (-math.log(0.25) - math.log(0.4)), rel_tol=1e-9, abs_tol=1e-12)
     assert k2_stag["per_token_oracle_nll"] <= k2_stag["ensemble_nll"] <= k2_stag["mean_phase_nll"]
 
     k2_adj = res["subsets"]["K2_adjacent"]

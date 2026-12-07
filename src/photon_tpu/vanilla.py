@@ -15,6 +15,7 @@ from .nn import (
     NormParams,
     apply_norm,
     causal_block,
+    embedding_lookup,
     init_block,
     init_norm,
 )
@@ -87,13 +88,18 @@ def vanilla_forward(
     attn_backend: str = "auto",
 ) -> jax.Array:
     """Full cache-free forward pass -> logits [B, T, vocab_size]."""
-    x = params.tok[input_ids]
+    x = embedding_lookup(params.tok, input_ids)
     if params.pos is not None:
         x = x + params.pos[: input_ids.shape[1], :][None, :, :]
     rope_theta = config.rope_theta if config.block_type == "llama" else None
     for blk in params.blocks:
         x = causal_block(
-            blk, x, config.num_heads, rope_theta, attn_backend=attn_backend
+            blk,
+            x,
+            config.num_heads,
+            rope_theta,
+            attn_backend=attn_backend,
+            window_size=config.window_size,
         )
     hidden = apply_norm(params.final_norm, x)
     return _vanilla_lm_head(params, hidden)
@@ -130,12 +136,15 @@ def vanilla_prefill(
             cache_pos=0,
             prefill=True,
             attn_backend=attn_backend,
+            window_size=config.window_size,
         )
         new_kvs.append(new_kv)
 
     hidden = apply_norm(params.final_norm, x[:, -1:, :])
     last_logits = _vanilla_lm_head(params, hidden)[:, 0, :]
-    new_cache = VanillaKVCache(kv=tuple(new_kvs), pos=jnp.asarray(T, dtype=jnp.int32))
+    new_cache = VanillaKVCache(
+        kv=tuple(new_kvs), pos=jnp.asarray(T, dtype=jnp.int32), window_size=config.window_size
+    )
     return last_logits, new_cache
 
 
@@ -167,12 +176,13 @@ def vanilla_step(
             cache_pos=cache.pos,
             prefill=False,
             attn_backend="xla",
+            window_size=config.window_size,
         )
         new_kvs.append(new_kv)
 
     hidden = apply_norm(params.final_norm, x[:, -1:, :])
     logits = _vanilla_lm_head(params, hidden)[:, 0, :]
-    new_cache = VanillaKVCache(kv=tuple(new_kvs), pos=cache.pos + 1)
+    new_cache = VanillaKVCache(kv=tuple(new_kvs), pos=cache.pos + 1, window_size=config.window_size)
     return logits, new_cache
 
 

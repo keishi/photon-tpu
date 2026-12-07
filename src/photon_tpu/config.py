@@ -9,6 +9,7 @@ CHUNKER_TYPES = ("concat", "pure_concat", "paper_concat", "mean", "attn_pool", "
 BLOCK_TYPES = ("llama", "prelnorm_gelu")
 CONVERTER_ALIGNMENTS = ("previous_parent", "predictive_parent")
 FEEDBACK_MODES = ("none", "block_token", "block_latent")
+L1_MODES = ("standard", "dual_same_phase", "staggered", "overlap_2c")
 
 
 @dataclass(frozen=True)
@@ -42,6 +43,11 @@ class PhotonConfig:
     max_position_embeddings: int = 4096
     initializer_range: float = 0.02
     tie_word_embeddings: bool = True
+    l1_mode: str = "standard"
+    l1_stream_dim: int | None = None
+    l1_stream_heads: int | None = None
+    l1_stream_intermediate_size: int | None = None
+    l1_mid_prefix_length: int = 1
 
     def __post_init__(self) -> None:
         L = self.num_levels
@@ -118,28 +124,69 @@ class PhotonConfig:
                 raise ValueError(f"unknown chunker type: {ctype}")
         for l, ctype in enumerate(self.chunker_types):
             if ctype == "pure_concat":
-                need = self.chunk_sizes[l] * self.encoder_hidden_sizes[l]
-                if self.encoder_hidden_sizes[l + 1] != need:
+                mult = 2 if (l == 0 and self.l1_mode == "overlap_2c") else 1
+                need = mult * self.chunk_sizes[l] * self.encoder_hidden_sizes[l]
+                out_expected = (
+                    self.l1_stream_dim
+                    if (l == 0 and self.l1_mode in ("dual_same_phase", "staggered") and self.l1_stream_dim is not None)
+                    else self.encoder_hidden_sizes[l + 1]
+                )
+                if out_expected != need:
                     raise ValueError(
-                        f"pure_concat at level {l} requires encoder_hidden_sizes"
-                        f"[{l + 1}] == {need}, got {self.encoder_hidden_sizes[l + 1]}"
+                        f"pure_concat at level {l} requires encoder stream dim == {need}, got {out_expected}"
                     )
-        block_dims = set(self.encoder_hidden_sizes[1:]) | set(
-            self.decoder_hidden_sizes[:L]
-        )
-        for d in block_dims:
-            if d % self.num_heads != 0:
+        if self.l1_mode not in L1_MODES:
+            raise ValueError(f"unknown l1_mode: {self.l1_mode!r}; expected one of {L1_MODES}")
+        if self.l1_mode != "standard":
+            if L != 1 or self.chunk_sizes[0] < 4 or self.chunk_sizes[0] % 2 != 0:
                 raise ValueError(
-                    f"hidden size {d} is not divisible by num_heads={self.num_heads}"
+                    "l1_mode != 'standard' requires num_levels == 1 and an even chunk_sizes[0] >= 4"
+                )
+            if self.l1_mode in ("dual_same_phase", "staggered"):
+                if self.l1_stream_dim is None or self.encoder_hidden_sizes[1] != 2 * self.l1_stream_dim:
+                    raise ValueError(
+                        "dual_same_phase/staggered requires l1_stream_dim and encoder_hidden_sizes[1] == 2 * l1_stream_dim"
+                    )
+                sh = self.l1_stream_heads or self.num_heads
+                if self.l1_stream_dim % sh != 0:
+                    raise ValueError(
+                        f"l1_stream_dim={self.l1_stream_dim} must be divisible by stream heads={sh}"
+                    )
+                if self.block_type == "llama" and (self.l1_stream_dim // sh) % 2 != 0:
+                    raise ValueError("l1 stream head_dim must be even for RoPE")
+                if self.l1_mode == "staggered" and self.l1_mid_prefix_length < 1:
+                    raise ValueError("l1_mid_prefix_length must be >= 1 for staggered mode")
+            elif self.chunker_types[0] not in ("concat", "paper_concat", "pure_concat"):
+                raise ValueError("overlap_2c requires concat/paper_concat/pure_concat at level 0")
+        enc_block_dims = (
+            {self.effective_l1_stream_dim}
+            if self.l1_mode in ("dual_same_phase", "staggered")
+            else set(self.encoder_hidden_sizes[1:])
+        )
+        block_dims = enc_block_dims | set(self.decoder_hidden_sizes[:L])
+        for d in block_dims:
+            heads = (
+                self.effective_l1_stream_heads
+                if (self.l1_mode in ("dual_same_phase", "staggered") and d == self.effective_l1_stream_dim)
+                else self.num_heads
+            )
+            if d % heads != 0:
+                raise ValueError(
+                    f"hidden size {d} is not divisible by num_heads={heads}"
                 )
         if self.block_type not in BLOCK_TYPES:
             raise ValueError(f"unknown block_type: {self.block_type}")
         if self.block_type == "llama":
             for d in block_dims:
-                if (d // self.num_heads) % 2 != 0:
+                heads = (
+                    self.effective_l1_stream_heads
+                    if (self.l1_mode in ("dual_same_phase", "staggered") and d == self.effective_l1_stream_dim)
+                    else self.num_heads
+                )
+                if (d // heads) % 2 != 0:
                     raise ValueError(
-                        f"head dim {d // self.num_heads} must be even for RoPE "
-                        f"(hidden size {d}, num_heads={self.num_heads})"
+                        f"head dim {d // heads} must be even for RoPE "
+                        f"(hidden size {d}, num_heads={heads})"
                     )
         for c in self.chunk_sizes:
             if c < 2:
@@ -179,6 +226,29 @@ class PhotonConfig:
     @property
     def needs_decoder_embedder(self) -> bool:
         return self.decoder_hidden_sizes[0] != self.encoder_hidden_sizes[0]
+
+    @property
+    def effective_l1_stream_dim(self) -> int:
+        if self.l1_mode in ("dual_same_phase", "staggered"):
+            assert self.l1_stream_dim is not None
+            return self.l1_stream_dim
+        return self.encoder_hidden_sizes[1]
+
+    @property
+    def effective_l1_stream_heads(self) -> int:
+        if self.l1_mode in ("dual_same_phase", "staggered") and self.l1_stream_heads is not None:
+            return self.l1_stream_heads
+        return self.num_heads
+
+    @property
+    def effective_l1_stream_intermediate(self) -> int | None:
+        if self.l1_mode in ("dual_same_phase", "staggered"):
+            return self.l1_stream_intermediate_size
+        return self.intermediate_size
+
+    def decoder_chunk_slots(self, level: int = 0) -> int:
+        extra = self.l1_mid_prefix_length if (level == 0 and self.l1_mode == "staggered") else 0
+        return self.converter_prefix_lengths[level] + self.chunk_sizes[level] - 1 + extra
 
     @property
     def total_compression(self) -> int:
@@ -302,6 +372,7 @@ class VanillaConfig:
     max_position_embeddings: int = 4096
     initializer_range: float = 0.02
     tie_word_embeddings: bool = True
+    window_size: int | None = None
 
     def __post_init__(self) -> None:
         if self.hidden_size % self.num_heads != 0:
@@ -312,6 +383,8 @@ class VanillaConfig:
             raise ValueError(f"unknown block_type: {self.block_type}")
         if self.block_type == "llama" and (self.hidden_size // self.num_heads) % 2 != 0:
             raise ValueError("head_dim must be even for RoPE")
+        if self.window_size is not None and self.window_size < 1:
+            raise ValueError(f"window_size must be >= 1 when set, got {self.window_size}")
 
     @classmethod
     def tiny(cls, **overrides) -> "VanillaConfig":

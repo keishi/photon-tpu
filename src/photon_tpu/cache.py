@@ -33,6 +33,11 @@ class HierarchicalCache:
     stream_len: tuple[jax.Array, ...]  # int32 scalar per level (L+1)
     pending_dec0: jax.Array | None = None  # [B, C_0, D_dec0] when asymmetric
     pending_block: jax.Array | None = None  # [B, C_0 * C_1, D_enc0] for block_token feedback
+    enc_kv_b: tuple[tuple[jax.Array, jax.Array], ...] | None = None
+    enc_pos_b: jax.Array | None = None  # int32 scalar
+    last_enc_a: jax.Array | None = None  # [B, 1, D_s]
+    last_enc_b: jax.Array | None = None  # [B, 1, D_s]
+    prev_chunk_emb: jax.Array | None = None  # [B, half or C_0, D_enc0]
 
 
 @jax.tree_util.register_dataclass
@@ -42,6 +47,7 @@ class VanillaKVCache:
 
     kv: tuple[tuple[jax.Array, jax.Array], ...]  # per layer: [B, H, max_len, hd]
     pos: jax.Array  # int32 scalar
+    window_size: int | None = field(default=None, metadata=dict(static=True))
 
 
 def allocate_photon_enc_kv(
@@ -60,10 +66,16 @@ def allocate_photon_enc_kv(
         if mode == "recgen" and c < L - 1:
             enc_kv.append(None)
             continue
-        max_len = max(1, max_total_tokens // scale + 1)
-        dim = config.encoder_hidden_sizes[c + 1]
-        hd = dim // config.num_heads
-        shape = (batch_size, config.num_heads, max_len, hd)
+        extra_slot = 2 if (c == 0 and config.l1_mode != "standard") else 1
+        max_len = max(1, max_total_tokens // scale + extra_slot)
+        if c == 0 and config.l1_mode in ("dual_same_phase", "staggered"):
+            dim = config.effective_l1_stream_dim
+            heads = config.effective_l1_stream_heads
+        else:
+            dim = config.encoder_hidden_sizes[c + 1]
+            heads = config.num_heads
+        hd = dim // heads
+        shape = (batch_size, heads, max_len, hd)
         level_kv = tuple(
             (jnp.zeros(shape, dtype=dtype), jnp.zeros(shape, dtype=dtype))
             for _ in range(config.encoder_layers[c])
@@ -72,16 +84,36 @@ def allocate_photon_enc_kv(
     return tuple(enc_kv)
 
 
+def allocate_photon_enc_kv_b(
+    batch_size: int,
+    config: PhotonConfig,
+    max_total_tokens: int,
+    dtype: jnp.dtype,
+) -> tuple[tuple[jax.Array, jax.Array], ...] | None:
+    """Allocate static BNTD encoder KV buffers for Stream B when dual-stream."""
+    if config.l1_mode not in ("dual_same_phase", "staggered"):
+        return None
+    max_len = max(1, max_total_tokens // config.chunk_sizes[0] + 2)
+    dim = config.effective_l1_stream_dim
+    heads = config.effective_l1_stream_heads
+    hd = dim // heads
+    shape = (batch_size, heads, max_len, hd)
+    return tuple(
+        (jnp.zeros(shape, dtype=dtype), jnp.zeros(shape, dtype=dtype))
+        for _ in range(config.encoder_layers[0])
+    )
+
+
 def allocate_photon_dec_kv(
     batch_size: int,
     config: PhotonConfig,
     dtype: jnp.dtype,
 ) -> tuple[tuple[tuple[jax.Array, jax.Array], ...], ...]:
-    """Allocate bounded per-chunk BNTD local decoder KV buffers (R_c + C_c - 1)."""
+    """Allocate bounded per-chunk BNTD local decoder KV buffers."""
     L = config.num_levels
     dec_kv = []
     for c in range(L):
-        num_slots = config.converter_prefix_lengths[c] + config.chunk_sizes[c] - 1
+        num_slots = config.decoder_chunk_slots(c)
         dim = config.decoder_hidden_sizes[c]
         hd = dim // config.num_heads
         shape = (batch_size, config.num_heads, num_slots, hd)
@@ -105,7 +137,7 @@ def allocate_vanilla_kv(
         (jnp.zeros(shape, dtype=dtype), jnp.zeros(shape, dtype=dtype))
         for _ in range(config.num_layers)
     )
-    return VanillaKVCache(kv=kv, pos=jnp.zeros((), dtype=jnp.int32))
+    return VanillaKVCache(kv=kv, pos=jnp.zeros((), dtype=jnp.int32), window_size=config.window_size)
 
 
 def _tensor_nbytes(t: jax.Array) -> int:
@@ -124,8 +156,9 @@ def memory_report(cache: HierarchicalCache | VanillaKVCache) -> dict:
     """Report both active (logical) and preallocated static HBM state bytes."""
     if isinstance(cache, VanillaKVCache):
         pos = int(cache.pos)
+        active_len = min(pos, cache.window_size) if cache.window_size is not None else pos
         B = cache.kv[0][0].shape[0]
-        growing = sum(_active_kv_bytes(k, v, pos) for k, v in cache.kv)
+        growing = sum(_active_kv_bytes(k, v, active_len) for k, v in cache.kv)
         allocated = sum(_tensor_nbytes(k) + _tensor_nbytes(v) for k, v in cache.kv)
         return {
             "batch_size": B,
@@ -149,9 +182,14 @@ def memory_report(cache: HierarchicalCache | VanillaKVCache) -> dict:
             growing_per_level.append(0)
         else:
             pos_c = int(cache.enc_pos[c])
-            growing_per_level.append(
-                sum(_active_kv_bytes(k, v, pos_c) for k, v in lvl_kv)
-            )
+            lvl_bytes = sum(_active_kv_bytes(k, v, pos_c) for k, v in lvl_kv)
+            if c == 0 and cache.enc_kv_b is not None:
+                pos_b = int(cache.enc_pos_b) if cache.enc_pos_b is not None else pos_c
+                lvl_bytes += sum(_active_kv_bytes(k, v, pos_b) for k, v in cache.enc_kv_b)
+                allocated_growing += sum(
+                    _tensor_nbytes(k) + _tensor_nbytes(v) for k, v in cache.enc_kv_b
+                )
+            growing_per_level.append(lvl_bytes)
             allocated_growing += sum(
                 _tensor_nbytes(k) + _tensor_nbytes(v) for k, v in lvl_kv
             )
@@ -173,6 +211,9 @@ def memory_report(cache: HierarchicalCache | VanillaKVCache) -> dict:
 
     if cache.pending_block is not None:
         bounded += _tensor_nbytes(cache.pending_block)
+    for opt_arr in (cache.last_enc_a, cache.last_enc_b, cache.prev_chunk_emb):
+        if opt_arr is not None:
+            bounded += _tensor_nbytes(opt_arr)
 
     allocated_bounded = (
         sum(_tensor_nbytes(p) for p in cache.pending)
@@ -185,6 +226,11 @@ def memory_report(cache: HierarchicalCache | VanillaKVCache) -> dict:
         + sum(_tensor_nbytes(d) for d in cache.dec_last)
         + (_tensor_nbytes(cache.pending_dec0) if cache.pending_dec0 is not None else 0)
         + (_tensor_nbytes(cache.pending_block) if cache.pending_block is not None else 0)
+        + sum(
+            _tensor_nbytes(opt_arr)
+            for opt_arr in (cache.last_enc_a, cache.last_enc_b, cache.prev_chunk_emb)
+            if opt_arr is not None
+        )
     )
 
     growing = sum(growing_per_level)

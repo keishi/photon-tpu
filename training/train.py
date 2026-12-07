@@ -29,7 +29,7 @@ from photon_tpu import (
 )
 
 from .checkpoint import find_latest_checkpoint, load_checkpoint, save_checkpoint
-from .data import TokenDataset
+from .data import PrefetchBatchIterator, TokenDataset
 from .optim import adamw_update, cosine_warmup_lr, init_adamw
 
 VARIANTS = ("vanilla", "photon_a", "photon_b", "photon_c")
@@ -149,6 +149,89 @@ def build_model_config(
                 tie_word_embeddings=False,
                 max_position_embeddings=2048,
             )
+        if norm_scale == "nanoa1dualsame":
+            return PhotonConfig(
+                vocab_size=vs,
+                num_levels=1,
+                chunk_sizes=(4,),
+                encoder_hidden_sizes=(96, 384),
+                decoder_hidden_sizes=(384, 384),
+                encoder_layers=(6,),
+                decoder_layers=(6,),
+                chunker_types=("paper_concat",),
+                converter_prefix_lengths=(2,),
+                converter_alignment=converter_alignment,
+                num_heads=6,
+                intermediate_size=1024,
+                tie_word_embeddings=False,
+                max_position_embeddings=2048,
+                l1_mode="dual_same_phase",
+                l1_stream_dim=192,
+                l1_stream_heads=3,
+                l1_stream_intermediate_size=512,
+            )
+        if norm_scale == "nanoa1staggerediso":
+            return PhotonConfig(
+                vocab_size=vs,
+                num_levels=1,
+                chunk_sizes=(4,),
+                encoder_hidden_sizes=(96, 384),
+                decoder_hidden_sizes=(384, 384),
+                encoder_layers=(6,),
+                decoder_layers=(6,),
+                chunker_types=("paper_concat",),
+                converter_prefix_lengths=(2,),
+                converter_alignment=converter_alignment,
+                num_heads=6,
+                intermediate_size=1024,
+                tie_word_embeddings=False,
+                max_position_embeddings=2048,
+                l1_mode="staggered",
+                l1_stream_dim=192,
+                l1_stream_heads=3,
+                l1_stream_intermediate_size=512,
+                l1_mid_prefix_length=1,
+            )
+        if norm_scale == "nanoa1staggeredfull":
+            return PhotonConfig(
+                vocab_size=vs,
+                num_levels=1,
+                chunk_sizes=(4,),
+                encoder_hidden_sizes=(96, 768),
+                decoder_hidden_sizes=(384, 768),
+                encoder_layers=(6,),
+                decoder_layers=(6,),
+                chunker_types=("paper_concat",),
+                converter_prefix_lengths=(2,),
+                converter_alignment=converter_alignment,
+                num_heads=6,
+                intermediate_size=1024,
+                tie_word_embeddings=False,
+                max_position_embeddings=2048,
+                l1_mode="staggered",
+                l1_stream_dim=384,
+                l1_stream_heads=6,
+                l1_stream_intermediate_size=1024,
+                l1_mid_prefix_length=1,
+            )
+        if norm_scale == "nanoa1overlap2c":
+            return PhotonConfig(
+                vocab_size=vs,
+                num_levels=1,
+                chunk_sizes=(4,),
+                encoder_hidden_sizes=(96, 384),
+                decoder_hidden_sizes=(384, 384),
+                encoder_layers=(6,),
+                decoder_layers=(6,),
+                chunker_types=("paper_concat",),
+                converter_prefix_lengths=(2,),
+                converter_alignment=converter_alignment,
+                num_heads=6,
+                intermediate_size=1024,
+                tie_word_embeddings=False,
+                max_position_embeddings=2048,
+                l1_mode="overlap_2c",
+            )
         raise ValueError(f"unknown scale for {variant}: {scale}")
 
     raise ValueError(f"unknown variant {variant!r}; choose from {VARIANTS}")
@@ -204,17 +287,25 @@ def estimate_train_flops_per_token(
         d_in = cfg.encoder_hidden_sizes[l]
         d_l = cfg.encoder_hidden_sizes[l + 1]
         ctype = cfg.chunker_types[l]
-        chunk_proj = 0.0
-        if ctype in ("concat", "paper_concat"):
-            chunk_proj = 2.0 * cfg.chunk_sizes[l] * d_in * d_l
-        elif ctype in ("mean", "last_token", "attn_pool"):
-            chunk_proj = 2.0 * d_in * d_l
-            if ctype == "attn_pool":
-                chunk_proj += 4.0 * d_in * d_in * cfg.chunk_sizes[l]
-        blk = _block_flops(
-            d_l, cfg.block_type, cfg.mlp_ratio, cfg.intermediate_size, 0.5 * len_l
-        )
-        fl = (cfg.encoder_layers[l] * blk + chunk_proj) / scale
+        if l == 0 and cfg.l1_mode in ("dual_same_phase", "staggered"):
+            s_dim = cfg.effective_l1_stream_dim
+            s_inter = cfg.effective_l1_stream_intermediate
+            chunk_proj = 2.0 * cfg.chunk_sizes[0] * d_in * s_dim if ctype in ("concat", "paper_concat") else 0.0
+            blk = _block_flops(s_dim, cfg.block_type, cfg.mlp_ratio, s_inter, 0.5 * len_l)
+            fl = 2.0 * (cfg.encoder_layers[0] * blk + chunk_proj) / scale
+        else:
+            chunk_proj = 0.0
+            win_mult = 2.0 if (l == 0 and cfg.l1_mode == "overlap_2c") else 1.0
+            if ctype in ("concat", "paper_concat"):
+                chunk_proj = 2.0 * win_mult * cfg.chunk_sizes[l] * d_in * d_l
+            elif ctype in ("mean", "last_token", "attn_pool"):
+                chunk_proj = 2.0 * d_in * d_l
+                if ctype == "attn_pool":
+                    chunk_proj += 4.0 * d_in * d_in * cfg.chunk_sizes[l]
+            blk = _block_flops(
+                d_l, cfg.block_type, cfg.mlp_ratio, cfg.intermediate_size, 0.5 * len_l
+            )
+            fl = (cfg.encoder_layers[l] * blk + chunk_proj) / scale
         enc_level_flops.append(fl)
         fwd += fl
 
@@ -224,17 +315,20 @@ def estimate_train_flops_per_token(
         scale_up = math.prod(cfg.chunk_sizes[: l + 1])
         scale_down = math.prod(cfg.chunk_sizes[:l]) if l > 0 else 1
         d_l = cfg.decoder_hidden_sizes[l]
-        span = cfg.converter_prefix_lengths[l] + 0.5 * cfg.chunk_sizes[l]
+        extra_mid = cfg.l1_mid_prefix_length if (l == 0 and cfg.l1_mode == "staggered") else 0
+        base_slots = cfg.converter_prefix_lengths[l] + cfg.chunk_sizes[l] - 1
+        slot_mult = (base_slots + extra_mid) / base_slots if extra_mid else 1.0
+        span = cfg.converter_prefix_lengths[l] + extra_mid + 0.5 * cfg.chunk_sizes[l]
         blk = _block_flops(
             d_l, cfg.block_type, cfg.mlp_ratio, cfg.intermediate_size, span
         )
         conv = (
             2.0
             * cfg.decoder_hidden_sizes[l + 1]
-            * cfg.converter_prefix_lengths[l]
+            * (cfg.converter_prefix_lengths[l] + extra_mid)
             * d_l
         )
-        fl = (cfg.decoder_layers[l] * blk) / scale_down + conv / scale_up
+        fl = slot_mult * (cfg.decoder_layers[l] * blk) / scale_down + conv / scale_up
         dec_level_flops.append(fl)
         fwd += fl
 
@@ -290,6 +384,7 @@ def train_model(
     seed: int = 42,
     data_seed: int = 1337,
     resume: bool = False,
+    steps_per_launch: int = 10,
 ) -> dict:
     """Train one M1 variant cleanly with deterministic batches and checkpoints."""
     if variant not in VARIANTS:
@@ -366,7 +461,7 @@ def train_model(
             rec = jnp.zeros((), dtype=jnp.float32)
             return ce, (ce, rec)
         if variant == "photon_a":
-            out = photon_forward(p, cfg, x, attn_backend=attn_backend)
+            out = photon_forward(p, cfg, x, attn_backend=attn_backend, compute_rec_loss=False)
             ce = cross_entropy_loss(out.logits, y)
             rec = jnp.zeros((), dtype=jnp.float32)
             return ce, (ce, rec)
@@ -395,31 +490,52 @@ def train_model(
 
     grad_fn = jax.value_and_grad(_loss_fn, has_aux=True)
 
-    @jax.jit
-    def jit_train_step(p_fp32, o_state, x_mb, y_mb, rng, step_lr):
-        zero_grads = jax.tree_util.tree_map(jnp.zeros_like, p_fp32)
-        zero_acc = jnp.zeros((), dtype=jnp.float32)
+    steps_per_launch = max(1, int(steps_per_launch))
 
-        def _micro(carry, xy_k):
-            g_acc, tot_acc, ce_acc, rec_acc = carry
-            xm, ym, km = xy_k
-            (loss_val, (ce_val, rec_val)), grads = grad_fn(p_fp32, xm, ym, km)
-            new_g = jax.tree_util.tree_map(
-                lambda a, b: a + b.astype(jnp.float32), g_acc, grads
-            )
-            return (
-                new_g,
-                tot_acc + loss_val,
-                ce_acc + ce_val,
-                rec_acc + rec_val,
-            ), None
-
-        keys = jax.random.split(rng, grad_accum)
-        (g_sum, tot_sum, ce_sum, rec_sum), _ = jax.lax.scan(
-            _micro, (zero_grads, zero_acc, zero_acc, zero_acc), (x_mb, y_mb, keys)
+    def _single_step_body(p_fp32, o_state, x_mb, y_mb, rng, step_idx):
+        next_rng, step_rng = jax.random.split(rng)
+        step_lr = cosine_warmup_lr(
+            step_idx,
+            max_lr=lr,
+            min_lr=min_lr,
+            warmup_steps=warmup_steps,
+            total_steps=lr_total_steps,
         )
-        inv_ga = 1.0 / float(grad_accum)
-        avg_grads = jax.tree_util.tree_map(lambda g: g * inv_ga, g_sum)
+        if grad_accum == 1:
+            (tot_mean, (ce_mean, rec_mean)), avg_grads = grad_fn(
+                p_fp32, x_mb[0], y_mb[0], step_rng
+            )
+            avg_grads = jax.tree_util.tree_map(
+                lambda g: g.astype(jnp.float32), avg_grads
+            )
+        else:
+            zero_grads = jax.tree_util.tree_map(jnp.zeros_like, p_fp32)
+            zero_acc = jnp.zeros((), dtype=jnp.float32)
+
+            def _micro(carry, xy_k):
+                g_acc, tot_acc, ce_acc, rec_acc = carry
+                xm, ym, km = xy_k
+                (loss_val, (ce_val, rec_val)), grads = grad_fn(p_fp32, xm, ym, km)
+                new_g = jax.tree_util.tree_map(
+                    lambda a, b: a + b.astype(jnp.float32), g_acc, grads
+                )
+                return (
+                    new_g,
+                    tot_acc + loss_val,
+                    ce_acc + ce_val,
+                    rec_acc + rec_val,
+                ), None
+
+            keys = jax.random.split(step_rng, grad_accum)
+            (g_sum, tot_sum, ce_sum, rec_sum), _ = jax.lax.scan(
+                _micro, (zero_grads, zero_acc, zero_acc, zero_acc), (x_mb, y_mb, keys)
+            )
+            inv_ga = 1.0 / float(grad_accum)
+            avg_grads = jax.tree_util.tree_map(lambda g: g * inv_ga, g_sum)
+            tot_mean = tot_sum * inv_ga
+            ce_mean = ce_sum * inv_ga
+            rec_mean = rec_sum * inv_ga
+
         new_p, new_o, gnorm = adamw_update(
             p_fp32,
             avg_grads,
@@ -428,12 +544,40 @@ def train_model(
             weight_decay=weight_decay,
             max_grad_norm=max_grad_norm,
         )
-        return new_p, new_o, (
-            tot_sum * inv_ga,
-            ce_sum * inv_ga,
-            rec_sum * inv_ga,
+        return new_p, new_o, next_rng, (
+            tot_mean,
+            ce_mean,
+            rec_mean,
             gnorm,
+            step_lr,
         )
+
+    @jax.jit(donate_argnums=(0, 1))
+    def jit_train_step(p_fp32, o_state, x_mb, y_mb, rng, step_idx):
+        return _single_step_body(p_fp32, o_state, x_mb, y_mb, rng, step_idx)
+
+    if steps_per_launch > 1:
+
+        @jax.jit(donate_argnums=(0, 1))
+        def jit_train_burst(p_fp32, o_state, x_burst, y_burst, rng, step0):
+            def _scan_step(carry, inputs):
+                p_cur, o_cur, rng_cur, s_idx = carry
+                xb, yb = inputs
+                new_p, new_o, next_rng, metrics = _single_step_body(
+                    p_cur, o_cur, xb, yb, rng_cur, s_idx
+                )
+                return (new_p, new_o, next_rng, s_idx + 1), metrics
+
+            (new_p, new_o, next_rng, _), metrics_seq = jax.lax.scan(
+                _scan_step,
+                (p_fp32, o_state, rng, step0),
+                (x_burst, y_burst),
+            )
+            last_metrics = tuple(m[-1] for m in metrics_seq)
+            return new_p, new_o, next_rng, last_metrics
+
+    else:
+        jit_train_burst = None
 
     @jax.jit
     def jit_eval_batch(p_fp32, x, y):
@@ -441,7 +585,9 @@ def train_model(
         if variant == "vanilla":
             logits = vanilla_forward(p, cfg, x, attn_backend=attn_backend)
         else:
-            logits = photon_forward(p, cfg, x, attn_backend=attn_backend).logits
+            logits = photon_forward(
+                p, cfg, x, attn_backend=attn_backend, compute_rec_loss=False
+            ).logits
         return cross_entropy_loss(logits, y)
 
     def _run_val_eval(p_fp32) -> float:
@@ -451,12 +597,18 @@ def train_model(
             losses.append(float(jit_eval_batch(p_fp32, jnp.asarray(vx), jnp.asarray(vy))))
         return sum(losses) / len(losses)
 
+    if history:
+        history_path.write_text("\n".join(json.dumps(r) for r in history) + "\n")
+    else:
+        history_path.write_text("")
+
     def _append_history(row: dict) -> None:
         history.append(row)
-        history_path.write_text("\n".join(json.dumps(r) for r in history) + "\n")
+        with history_path.open("a") as f:
+            f.write(json.dumps(row) + "\n")
 
     ckpt_milestones = sorted(t for t in checkpoint_tokens if t > tokens_seen and t <= max_tokens)
-    next_eval_tokens = ((tokens_seen // eval_every_tokens) + 1) * eval_every_tokens if eval_every_tokens > 0 else max_tokens + 1
+    next_eval_tokens = ((tokens_seen // eval_every_tokens) + 1) * eval_every_tokens if eval_every_tokens > 0 else max_tokens + tokens_per_step + 1
 
     saved_checkpoints: list[str] = []
     t_run_start = time.perf_counter()
@@ -484,86 +636,126 @@ def train_model(
     last_log_t = t_loop_start
     last_log_toks = tokens_seen
 
-    while step < target_steps and tokens_seen < max_tokens:
-        xb, yb = train_ds.get_batch(step, batch_size)
-        x_mb = jnp.asarray(xb.reshape(grad_accum, micro_batch, seq_len))
-        y_mb = jnp.asarray(yb.reshape(grad_accum, micro_batch, seq_len))
-        step_lr = cosine_warmup_lr(
-            step,
-            max_lr=lr,
-            min_lr=min_lr,
-            warmup_steps=warmup_steps,
-            total_steps=lr_total_steps,
-        )
-        train_rng, step_rng = jax.random.split(train_rng)
-        params_fp32, opt_state, metrics = jit_train_step(
-            params_fp32, opt_state, x_mb, y_mb, step_rng, step_lr
-        )
-        jax.block_until_ready(metrics[0])
-
-        step += 1
-        tokens_seen += tokens_per_step
-        now = time.perf_counter()
-        wall_s = prior_wall_s + (now - t_run_start)
-
-        if step % log_every_steps == 0 or step == start_step + 1:
-            tot_l, ce_l, rec_l, gn = [float(v) for v in metrics]
-            dt = max(now - last_log_t, 1e-9)
-            tok_s = (tokens_seen - last_log_toks) / dt
-            last_log_t = now
-            last_log_toks = tokens_seen
-            _append_history(
-                {
-                    "type": "train",
-                    "step": step,
-                    "tokens_seen": tokens_seen,
-                    "loss": tot_l,
-                    "ce_loss": ce_l,
-                    "rec_loss": rec_l,
-                    "grad_norm": gn,
-                    "lr": float(step_lr),
-                    "tok_s": tok_s,
-                    "wall_s": wall_s,
-                }
+    max_train_steps = min(
+        target_steps,
+        start_step + max(0, (max_tokens - tokens_seen + tokens_per_step - 1) // tokens_per_step),
+    )
+    prefetcher = PrefetchBatchIterator(
+        train_ds,
+        start_step=start_step,
+        end_step=max_train_steps,
+        batch_size=batch_size,
+        grad_accum=grad_accum,
+        maxsize=max(4, steps_per_launch * 2),
+    )
+    try:
+        while step < target_steps and tokens_seen < max_tokens:
+            next_log_step = ((step // log_every_steps) + 1) * log_every_steps
+            next_tok_step = step + max(
+                1, (max_tokens - tokens_seen + tokens_per_step - 1) // tokens_per_step
             )
-            print(
-                f"[{variant}] step={step}/{target_steps} tok={tokens_seen:,} "
-                f"ce={ce_l:.4f} rec={rec_l:.4f} tok/s={tok_s:,.0f} lr={float(step_lr):.2e}",
-                flush=True,
-            )
+            boundary_step = min(target_steps, next_log_step, next_tok_step)
+            if eval_every_tokens > 0:
+                next_eval_step = step + max(
+                    1,
+                    (next_eval_tokens - tokens_seen + tokens_per_step - 1)
+                    // tokens_per_step,
+                )
+                boundary_step = min(boundary_step, next_eval_step)
+            if ckpt_milestones:
+                next_ckpt_step = step + max(
+                    1,
+                    (ckpt_milestones[0] - tokens_seen + tokens_per_step - 1)
+                    // tokens_per_step,
+                )
+                boundary_step = min(boundary_step, next_ckpt_step)
 
-        did_eval = False
-        val_loss = None
-        if tokens_seen >= next_eval_tokens or tokens_seen >= max_tokens or step == target_steps:
-            val_loss = _run_val_eval(params_fp32)
-            val_ppl = float(math.exp(min(val_loss, 20.0)))
-            _append_history(
-                {
-                    "type": "eval",
-                    "step": step,
-                    "tokens_seen": tokens_seen,
-                    "val_loss": val_loss,
-                    "val_ppl": val_ppl,
-                    "wall_s": wall_s,
-                }
-            )
-            print(
-                f"[{variant}] EVAL step={step} tok={tokens_seen:,} "
-                f"val_loss={val_loss:.4f} val_ppl={val_ppl:.2f}",
-                flush=True,
-            )
-            did_eval = True
-            while next_eval_tokens <= tokens_seen:
-                next_eval_tokens += eval_every_tokens
+            steps_to_boundary = boundary_step - step
+            if (
+                jit_train_burst is not None
+                and step > start_step
+                and steps_to_boundary >= steps_per_launch
+            ):
+                x_list = []
+                y_list = []
+                for _ in range(steps_per_launch):
+                    _, x_h, y_h = prefetcher.next_batch()
+                    x_list.append(x_h)
+                    y_list.append(y_h)
+                x_burst = jnp.asarray(np.stack(x_list, axis=0))
+                y_burst = jnp.asarray(np.stack(y_list, axis=0))
+                params_fp32, opt_state, train_rng, metrics = jit_train_burst(
+                    params_fp32,
+                    opt_state,
+                    x_burst,
+                    y_burst,
+                    train_rng,
+                    jnp.asarray(step, dtype=jnp.int32),
+                )
+                step += steps_per_launch
+                tokens_seen += steps_per_launch * tokens_per_step
+            else:
+                _, x_host, y_host = prefetcher.next_batch()
+                x_mb = jnp.asarray(x_host)
+                y_mb = jnp.asarray(y_host)
+                params_fp32, opt_state, train_rng, metrics = jit_train_step(
+                    params_fp32,
+                    opt_state,
+                    x_mb,
+                    y_mb,
+                    train_rng,
+                    jnp.asarray(step, dtype=jnp.int32),
+                )
 
-        hit_milestone = False
-        while ckpt_milestones and tokens_seen >= ckpt_milestones[0]:
-            ckpt_milestones.pop(0)
-            hit_milestone = True
+                step += 1
+                tokens_seen += tokens_per_step
 
-        if hit_milestone or tokens_seen >= max_tokens or step == target_steps:
-            if not did_eval:
+            should_log = step % log_every_steps == 0 or step == start_step + 1
+            should_eval = (
+                (eval_every_tokens > 0 and tokens_seen >= next_eval_tokens)
+                or tokens_seen >= max_tokens
+                or step == target_steps
+            )
+            hit_milestone = False
+            while ckpt_milestones and tokens_seen >= ckpt_milestones[0]:
+                ckpt_milestones.pop(0)
+                hit_milestone = True
+            should_ckpt = hit_milestone or tokens_seen >= max_tokens or step == target_steps
+
+            if should_log:
+                tot_l, ce_l, rec_l, gn, lr_v = [float(v) for v in metrics]
+                now = time.perf_counter()
+                wall_s = prior_wall_s + (now - t_run_start)
+                dt = max(now - last_log_t, 1e-9)
+                tok_s = (tokens_seen - last_log_toks) / dt
+                last_log_t = now
+                last_log_toks = tokens_seen
+                _append_history(
+                    {
+                        "type": "train",
+                        "step": step,
+                        "tokens_seen": tokens_seen,
+                        "loss": tot_l,
+                        "ce_loss": ce_l,
+                        "rec_loss": rec_l,
+                        "grad_norm": gn,
+                        "lr": lr_v,
+                        "tok_s": tok_s,
+                        "wall_s": wall_s,
+                    }
+                )
+                print(
+                    f"[{variant}] step={step}/{target_steps} tok={tokens_seen:,} "
+                    f"ce={ce_l:.4f} rec={rec_l:.4f} tok/s={tok_s:,.0f} lr={lr_v:.2e}",
+                    flush=True,
+                )
+
+            did_eval = False
+            val_loss = None
+            if should_eval:
                 val_loss = _run_val_eval(params_fp32)
+                now = time.perf_counter()
+                wall_s = prior_wall_s + (now - t_run_start)
                 val_ppl = float(math.exp(min(val_loss, 20.0)))
                 _append_history(
                     {
@@ -575,31 +767,68 @@ def train_model(
                         "wall_s": wall_s,
                     }
                 )
-            ckpt_path = save_checkpoint(
-                out_dir / "checkpoints",
-                params=params_fp32,
-                opt_state=opt_state,
-                step=step,
-                tokens_seen=tokens_seen,
-                variant=variant,
-                config=cfg,
-                extra_meta={
-                    "scale": scale,
-                    "converter_alignment": getattr(cfg, "converter_alignment", None),
-                    "val_loss": val_loss,
-                    "wall_s": wall_s,
-                    "rec_loss_weight": rec_loss_weight,
-                    "self_feed_prob": self_feed_prob,
-                },
-            )
-            saved_checkpoints.append(str(ckpt_path))
-            print(f"[{variant}] Saved checkpoint -> {ckpt_path.name}", flush=True)
+                print(
+                    f"[{variant}] EVAL step={step} tok={tokens_seen:,} "
+                    f"val_loss={val_loss:.4f} val_ppl={val_ppl:.2f}",
+                    flush=True,
+                )
+                did_eval = True
+                if eval_every_tokens > 0:
+                    while next_eval_tokens <= tokens_seen:
+                        next_eval_tokens += eval_every_tokens
+
+            if should_ckpt:
+                if not did_eval:
+                    val_loss = _run_val_eval(params_fp32)
+                    now = time.perf_counter()
+                    wall_s = prior_wall_s + (now - t_run_start)
+                    val_ppl = float(math.exp(min(val_loss, 20.0)))
+                    _append_history(
+                        {
+                            "type": "eval",
+                            "step": step,
+                            "tokens_seen": tokens_seen,
+                            "val_loss": val_loss,
+                            "val_ppl": val_ppl,
+                            "wall_s": wall_s,
+                        }
+                    )
+                else:
+                    wall_s = prior_wall_s + (time.perf_counter() - t_run_start)
+                ckpt_path = save_checkpoint(
+                    out_dir / "checkpoints",
+                    params=params_fp32,
+                    opt_state=opt_state,
+                    step=step,
+                    tokens_seen=tokens_seen,
+                    variant=variant,
+                    config=cfg,
+                    extra_meta={
+                        "scale": scale,
+                        "converter_alignment": getattr(cfg, "converter_alignment", None),
+                        "val_loss": val_loss,
+                        "wall_s": wall_s,
+                        "rec_loss_weight": rec_loss_weight,
+                        "self_feed_prob": self_feed_prob,
+                    },
+                )
+                saved_checkpoints.append(str(ckpt_path))
+                print(f"[{variant}] Saved checkpoint -> {ckpt_path.name}", flush=True)
+    finally:
+        prefetcher.close()
+
+    jax.block_until_ready(params_fp32)
 
     total_wall_s = prior_wall_s + (time.perf_counter() - t_run_start)
     train_rows = [r for r in history if r.get("type") == "train"]
     eval_rows = [r for r in history if r.get("type") == "eval"]
-    # Steady-state train tok/s excludes the very first compiled step
-    steady_toks = [r["tok_s"] for r in train_rows if r["step"] > 1] or [r["tok_s"] for r in train_rows]
+    # Steady-state train tok/s excludes compiled warmup windows
+    if steps_per_launch > 1 and len(train_rows) > 2:
+        steady_toks = [r["tok_s"] for r in train_rows[2:]]
+    else:
+        steady_toks = [r["tok_s"] for r in train_rows if r["step"] > start_step + 1] or [
+            r["tok_s"] for r in train_rows
+        ]
     avg_train_tok_s = (
         sum(steady_toks) / len(steady_toks)
         if steady_toks
@@ -687,6 +916,7 @@ def main(argv: list[str] | None = None) -> dict:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--data-seed", type=int, default=1337)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--steps-per-launch", type=int, default=10)
     args = parser.parse_args(argv)
 
     return train_model(
@@ -719,6 +949,7 @@ def main(argv: list[str] | None = None) -> dict:
         seed=args.seed,
         data_seed=args.data_seed,
         resume=args.resume,
+        steps_per_launch=args.steps_per_launch,
     )
 
 

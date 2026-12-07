@@ -77,6 +77,7 @@ def summarize_phase_nlls(
             raise ValueError(f"Empty phase subset: {label}")
         sub = arr[:, indices, :]  # [N, K, T]
         mean_phase_nll = float(np.mean(sub))
+        best_single_phase_nll = float(np.min(np.mean(sub, axis=(0, 2))))
 
         # Exact probability-averaged CE: -ln( (1/K) * sum_k exp(-nll_k) )
         log_p = -sub
@@ -96,6 +97,7 @@ def summarize_phase_nlls(
             "phases": list(indices),
             "k": len(indices),
             "mean_phase_nll": mean_phase_nll,
+            "best_single_phase_nll": best_single_phase_nll,
             "ensemble_nll": ensemble_nll,
             "per_token_oracle_nll": per_token_oracle_nll,
             "jensen_gain_nats": jensen_gain,

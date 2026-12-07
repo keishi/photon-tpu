@@ -21,6 +21,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PINNED_REPO = "ChiTako/unofficial-photon-repro-ja-250m-v4-2b"
 PINNED_REV = "f522988ff2f4db51a7bb04ab3c593f1d4c4f7bac"
+PINNED_SHA256 = "760cc776d63dd6f4c0c348ee0837feca26155684298fa3d2e608bbf39f7536b6"
 
 SAMPLE_JA_SEED = (
     "東京は日本の首都であり、政治・経済・文化の中心地として世界有数の大都市圏を形成している。"
@@ -959,24 +960,214 @@ def _run_moe_crossover_backend(out_path: Path) -> None:
     print(f"Saved moe_crossover results to {out_path}", flush=True)
 
 
-def _merge_tpu_report(out_path: Path, tpu_json_path: Path) -> None:
+def _index_rows(section: dict[str, Any] | None, tag: str | None = None) -> dict[tuple[int, int, int], dict[str, Any]]:
+    if not section:
+        return {}
+    buckets = section.get(tag, []) if tag else section.get("native", []) + section.get("extended", [])
+    return {
+        (int(r["batch_size"]), int(r["prompt_len"]), int(r["gen_len"])): r
+        for r in buckets
+        if r.get("status") == "ok"
+    }
+
+
+def _infer_tpu_moe_policy(moe_crossover: dict[str, Any]) -> tuple[int, str, str]:
+    """Infer recommended GPU/TPU low-N gather threshold and high-N prefill dispatch."""
+    if not moe_crossover:
+        return 0, "ragged_dot", "No MoE crossover data present."
+    # Check low-N (N <= 128) threshold from L0 layers where E=96 makes gather most attractive
+    l0_names = [n for n in ("L0_dec_E96_K3", "L0_enc_E96_K4") if n in moe_crossover]
+    target_names = l0_names or list(moe_crossover.keys())
+    max_gather_n = 0
+    for name in target_names:
+        rows = sorted(moe_crossover[name], key=lambda r: int(r["n_tokens"]))
+        contiguous = 0
+        for r in rows:
+            n = int(r["n_tokens"])
+            if r.get("best") == "gather":
+                contiguous = n
+            elif n <= 64 and contiguous == 0:
+                break
+        max_gather_n = max(max_gather_n, contiguous)
+
+    high_wins: dict[str, int] = {"gather": 0, "batched": 0, "ragged_dot": 0}
+    for rows in moe_crossover.values():
+        for r in rows:
+            if int(r["n_tokens"]) >= 512 and r.get("best") in high_wins:
+                high_wins[r["best"]] += 1
+    prefill_best = max(high_wins.items(), key=lambda kv: kv[1])[0] if any(high_wins.values()) else "ragged_dot"
+    note = (
+        f"Recommended `TPU_MOE_GATHER_MAX_TOKENS = {max_gather_n}` and "
+        f"high-N (`N >= 512`) prefill dispatch = `{prefill_best}` "
+        f"(high-N layer wins: {high_wins})."
+    )
+    return max_gather_n, prefill_best, note
+
+
+def format_tpu_comparison_markdown(
+    gpu_data: dict[str, Any],
+    tpu_data: dict[str, Any],
+    baseline_data: dict[str, Any] | None = None,
+) -> str:
+    """Format cross-hardware Study 12 Markdown tables from GPU + Colab TPU JSONs."""
+    tpu_dev = str(tpu_data.get("device_name", "TPU"))
+    gpu_opt = gpu_data.get("jax_opt") or gpu_data.get("jax") or {}
+    gpu_opt_map = _index_rows(gpu_opt)
+    pt_map = _index_rows((baseline_data or gpu_data).get("torch_eager"))
+    tpu_base = tpu_data.get("baseline")
+    tpu_opt = tpu_data.get("optimized")
+    tpu_base_map = _index_rows(tpu_base)
+    tpu_opt_map = _index_rows(tpu_opt)
+
+    lines: list[str] = [f"## Cross-Hardware Qualification Report (`RTX 5080` vs `{tpu_dev}`)", ""]
+
+    # 1. Permanent Scoreboard
+    lines += [
+        "### 1. Permanent RTX 5080 vs TPU Scoreboard",
+        "",
+        "| Workload | PT Eager RTX 5080 | JAX Opt RTX 5080 | TPU Baseline | TPU Opt | TPU Opt / GPU Opt |",
+        "|---|---:|---:|---:|---:|---:|",
+    ]
+    headline_specs = [
+        ("`B=1` native decode (`512+512`)", (1, 512, 512), "decode_tok_s", "tok/s"),
+        ("`B=16` native decode (`512+512`)", (16, 512, 512), "decode_tok_s", "tok/s"),
+        ("`B=32` native decode (`512+512`)", (32, 512, 512), "decode_tok_s", "tok/s"),
+        ("`B=16` 8K prompt decode (`8192+128`)", (16, 8192, 128), "decode_tok_s", "tok/s"),
+        ("`B=16` 1K prefill (`1024+128`)", (16, 1024, 128), "prefill_ms", "ms"),
+    ]
+    for title, key, field, unit in headline_specs:
+        pt_r = pt_map.get(key)
+        g_r = gpu_opt_map.get(key)
+        tb_r = tpu_base_map.get(key)
+        to_r = tpu_opt_map.get(key)
+        pt_s = f"`{pt_r[field]:,.1f} {unit}`" if pt_r else "—"
+        g_s = f"**`{g_r[field]:,.2f} {unit}`**" if g_r and unit == "ms" else (f"**`{g_r[field]:,.1f} {unit}`**" if g_r else "—")
+        tb_s = (f"`{tb_r[field]:,.2f} {unit}`" if unit == "ms" else f"`{tb_r[field]:,.1f} {unit}`") if tb_r else "—"
+        to_s = (f"**`{to_r[field]:,.2f} {unit}`**" if unit == "ms" else f"**`{to_r[field]:,.1f} {unit}`**") if to_r else "—"
+        if g_r and to_r and g_r[field] > 0 and to_r[field] > 0:
+            ratio = (g_r[field] / to_r[field]) if unit == "ms" else (to_r[field] / g_r[field])
+            r_s = f"`{ratio:.2f}×`"
+        else:
+            r_s = "—"
+        lines.append(f"| {title} | {pt_s} | {g_s} | {tb_s} | {to_s} | {r_s} |")
+    lines.append("")
+
+    # 2. Full TPU Native & Extended Breakdown
+    def _append_tpu_table(heading: str, tag: str, caveat: str | None = None) -> list[str]:
+        b_map = _index_rows(tpu_base, tag)
+        o_map = _index_rows(tpu_opt, tag)
+        all_keys = sorted(set(b_map.keys()) | set(o_map.keys()), key=lambda x: (x[1], x[2], x[0]))
+        if not all_keys:
+            return []
+        out_l = [heading, ""]
+        if caveat:
+            out_l += [caveat, ""]
+        out_l += [
+            "| `B` | `P` | `G` | Compile (`s`) | Prefill (`ms`) | TTFT (`ms`) | TPU Base (`tok/s`) | TPU Opt (`tok/s`) | Opt/Base | Step (`ms/tok`) | KV Alloc (`KiB`) | Peak (`MiB`) | Parity vs GPU |",
+            "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+        ]
+        for k in all_keys:
+            br = b_map.get(k)
+            orr = o_map.get(k)
+            ref = orr or br
+            assert ref is not None
+            b_s = f"`{br['decode_tok_s']:,.1f}`" if br else "—"
+            o_s = f"**`{orr['decode_tok_s']:,.1f}`**" if orr else "—"
+            sp_s = f"`{orr['decode_tok_s'] / br['decode_tok_s']:.2f}×`" if (br and orr and br["decode_tok_s"] > 0) else "—"
+            gr = gpu_opt_map.get(k)
+            if gr and ref.get("first_16_generated_ids") and gr.get("first_16_generated_ids"):
+                eq = ref["first_16_generated_ids"] == gr["first_16_generated_ids"]
+                if eq:
+                    par_s = "`16/16`"
+                else:
+                    n_m = sum(a == b for a, b in zip(ref["first_16_generated_ids"], gr["first_16_generated_ids"]))
+                    par_s = f"`{n_m}/16`"
+            else:
+                par_s = "—"
+            peak_v = ref.get("peak_bytes_mib", 0.0)
+            out_l.append(
+                f"| `{k[0]}` | `{k[1]}` | `{k[2]}` | `{ref['warmup_compile_s']:.2f}` | "
+                f"`{ref['prefill_ms']:.2f}` | `{ref['ttft_est_ms']:.2f}` | {b_s} | {o_s} | {sp_s} | "
+                f"`{ref['per_req_ms_per_tok']:.2f}` | `{ref['kv_alloc_bytes']/1024:.1f}` | `{peak_v:.1f}` | {par_s} |"
+            )
+        out_l.append("")
+        return out_l
+
+    lines += _append_tpu_table("### 2A. TPU Native Context (`P <= 1024`)", "native")
+    lines += _append_tpu_table(
+        "### 2B. TPU Extended Context Stress Tests (`P > 1024`)",
+        "extended",
+        "> **Scope Caveat:** Extended `P > 1024` runs measure runtime and KV-cache scaling only and do not establish long-context language quality.",
+    )
+
+    # 3. TPU MoE Crossover Analysis
+    moe_co = tpu_data.get("moe_crossover") or {}
+    lines += ["### 3. TPU MoE Crossover Analysis (`gather` vs `batched` vs `ragged_dot`)", ""]
+    if moe_co:
+        _, _, policy_note = _infer_tpu_moe_policy(moe_co)
+        lines += [policy_note, ""]
+        for lname, rows in moe_co.items():
+            lines += [
+                f"**`{lname}`**",
+                "",
+                "| `N` | `gather` (ms) | `batched` (ms) | `ragged_dot` (ms) | Winner |",
+                "|---:|---:|---:|---:|---|",
+            ]
+            for r in sorted(rows, key=lambda x: int(x["n_tokens"])):
+                lines.append(
+                    f"| `{int(r['n_tokens'])}` | `{r['gather_ms']:.3f}` | `{r['batched_ms']:.3f}` | "
+                    f"`{r['ragged_dot_ms']:.3f}` | `{r['best']}` |"
+                )
+            lines.append("")
+    else:
+        lines += ["No `moe_crossover` section found in TPU JSON.", ""]
+
+    # 4. Metadata & Parity Summary
+    sha = tpu_data.get("safetensors_sha256", "unknown")
+    sha_ok = sha == PINNED_SHA256
+    par_fix = tpu_data.get("parity_fixtures") or {}
+    ce_list = tpu_data.get("heldout_ce") or []
+    max_ce_diff = max((float(c["diff"]) for c in ce_list), default=None)
+    lines += [
+        "### 4. TPU Metadata & Parity Summary",
+        "",
+        f"- **Device / Backend:** `{tpu_dev}` (`{tpu_data.get('backend', 'tpu')}`, count=`{tpu_data.get('device_count', 1)}`), JAX `{tpu_data.get('jax_version', '?')}`",
+        f"- **Pinned Repo Rev:** `{tpu_data.get('repo_rev', 'unrecorded')}` | Checkpoint SHA-256 verified: `{sha_ok}` (`{sha}`)",
+        f"- **Load / Weights:** `{float(tpu_data.get('load_s', 0.0)):.2f}s`, resident `{float(tpu_data.get('resident_weight_bytes', 0.0))/(1024**2):.1f} MiB`",
+    ]
+    for mode_lbl, frows in par_fix.items():
+        avg_m = sum(float(x["bf16_ref_match"]) for x in frows) / max(len(frows), 1)
+        lines.append(f"- **Fixture Greedy Match (`{mode_lbl}`):** avg `{avg_m:.3f}` across {len(frows)} prompts")
+    if max_ce_diff is not None:
+        lines.append(f"- **Held-Out Passage CE Max Diff vs PyTorch BF16:** `{max_ce_diff:.4f}` nats across {len(ce_list)} passages")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _merge_tpu_report(
+    out_path: Path,
+    tpu_json_path: Path,
+    *,
+    baseline_json_path: Path | None = None,
+    write_markdown_path: Path | None = None,
+) -> None:
     tpu_data = json.loads(tpu_json_path.read_text())
     _merge_json(out_path, "tpu", tpu_data)
-    data = json.loads(out_path.read_text())
+    gpu_data = json.loads(out_path.read_text())
+    base_data = None
+    if baseline_json_path is not None and baseline_json_path.exists():
+        base_data = json.loads(baseline_json_path.read_text())
+    else:
+        default_base = out_path.parent / "baseline_rtx5080.json"
+        if default_base.exists() and default_base != out_path:
+            base_data = json.loads(default_base.read_text())
+    md = format_tpu_comparison_markdown(gpu_data, tpu_data, base_data)
+    if write_markdown_path is not None:
+        write_markdown_path.parent.mkdir(parents=True, exist_ok=True)
+        write_markdown_path.write_text(md, encoding="utf-8")
+        print(f"Wrote cross-hardware Markdown report to {write_markdown_path}")
     print(f"Merged TPU results from {tpu_json_path} into {out_path}")
-    for section in ("baseline", "optimized"):
-        sec = tpu_data.get(section)
-        if not sec:
-            continue
-        print(f"=== TPU ({tpu_data.get('device_name', 'TPU')}) [{section}] ===")
-        for row in sec.get("native", []):
-            if row.get("status") == "ok":
-                print(
-                    f"  B={row['batch_size']:2d} P={row['prompt_len']:4d} G={row['gen_len']:3d}: "
-                    f"dec={row['decode_tok_s']:7.1f} tok/s | pre={row['prefill_ms']:6.2f}ms"
-                )
-    if "jax_opt" in data:
-        print(f"GPU jax_opt rows present: {len(data['jax_opt'].get('native', []))}")
+    print(md)
 
 
 def main() -> None:
@@ -997,11 +1188,18 @@ def main() -> None:
     parser.add_argument("--out-json", default="checkpoints/photon_jp_250m/baseline_rtx5080.json")
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--merge-tpu-json", default=None)
+    parser.add_argument("--baseline-json", default=None)
+    parser.add_argument("--write-markdown", default=None)
     args = parser.parse_args()
 
     out_path = Path(args.out_json)
     if args.merge_tpu_json:
-        _merge_tpu_report(out_path, Path(args.merge_tpu_json))
+        _merge_tpu_report(
+            out_path,
+            Path(args.merge_tpu_json),
+            baseline_json_path=Path(args.baseline_json) if args.baseline_json else None,
+            write_markdown_path=Path(args.write_markdown) if args.write_markdown else None,
+        )
         if not args.backend:
             return
     if not args.backend:

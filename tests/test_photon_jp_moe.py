@@ -180,3 +180,58 @@ def test_moe_three_way_dispatch_parity():
         np.testing.assert_allclose(np.asarray(y_gat), np.asarray(y_rag), atol=1e-5, rtol=1e-5)
         np.testing.assert_allclose(np.asarray(y_bat), np.asarray(y_rag), atol=1e-5, rtol=1e-5)
         np.testing.assert_allclose(np.asarray(y_auto), np.asarray(y_rag), atol=1e-5, rtol=1e-5)
+
+
+def test_moe_group_limited_routing_parity():
+    cfg = PhotonJPMoEConfig(
+        enabled=True,
+        n_routed_experts=16,
+        n_shared_experts=1,
+        top_k=4,
+        n_groups=4,
+        topk_groups=2,
+        expert_inter_size=12,
+        shared_inter_size=16,
+        score_func="sigmoid",
+        norm_topk_prob=True,
+        routed_scaling_factor=2.5,
+    )
+    d = 24
+    k1, k2, k3, k4, k5, k6, k7 = jax.random.split(jax.random.PRNGKey(2026), 7)
+    params = MoEParams(
+        router=RouterParams(
+            weight=jax.random.normal(k1, (d, 16), dtype=jnp.float32) * 0.2,
+            expert_bias=jax.random.normal(k2, (16,), dtype=jnp.float32) * 0.1,
+        ),
+        experts=GroupedExpertsParams(
+            w_gate_up=jax.random.normal(k3, (16, d, 24), dtype=jnp.float32) * 0.1,
+            w_down=jax.random.normal(k4, (16, 12, d), dtype=jnp.float32) * 0.1,
+        ),
+        shared=SwiGLUParams(
+            w_gate=jax.random.normal(k5, (d, 16), dtype=jnp.float32) * 0.1,
+            w_up=jax.random.normal(k6, (d, 16), dtype=jnp.float32) * 0.1,
+            w_down=jax.random.normal(k7, (16, d), dtype=jnp.float32) * 0.1,
+        ),
+    )
+    x = jax.random.normal(jax.random.PRNGKey(88), (2, 5, d), dtype=jnp.float32)
+    flat = x.reshape((-1, d))
+
+    # Naive DeepSeek-V3 group-limited routing reference
+    logits = np.asarray(flat, dtype=np.float32) @ np.asarray(params.router.weight, dtype=np.float32)
+    scores = 1.0 / (1.0 + np.exp(-logits))
+    biased = scores + np.asarray(params.router.expert_bias, dtype=np.float32)[None, :]
+    g = biased.reshape((-1, cfg.n_groups, cfg.n_routed_experts // cfg.n_groups))
+    g_scores = np.sum(np.sort(g, axis=-1)[:, :, -2:], axis=-1)
+    keep_groups = np.argsort(-g_scores, axis=-1, kind="stable")[:, : cfg.topk_groups]
+    masked = np.full_like(g, -np.inf)
+    for row_i in range(biased.shape[0]):
+        masked[row_i, keep_groups[row_i]] = g[row_i, keep_groups[row_i]]
+    masked_flat = masked.reshape((-1, cfg.n_routed_experts))
+    ref_idx = np.argsort(-masked_flat, axis=-1, kind="stable")[:, : cfg.top_k]
+
+    y_rag, aux = moe_forward(params, cfg, x, return_aux=True, moe_dispatch="ragged_dot")
+    y_gat = moe_forward(params, cfg, x, moe_dispatch="gather")
+    y_bat = moe_forward(params, cfg, x, moe_dispatch="batched")
+    np.testing.assert_array_equal(np.asarray(aux["topk_idx"]), ref_idx)
+    np.testing.assert_allclose(np.asarray(y_gat), np.asarray(y_rag), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(y_bat), np.asarray(y_rag), atol=1e-5, rtol=1e-5)

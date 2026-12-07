@@ -34,22 +34,20 @@ All runs use identical `data/tinystories_4k` (`seq_len=512`, `batch_size=32`, `B
 
 ## 3. What This Tournament Establishes
 
-1. **At equal FLOPs (`1.63e+16`), `NanoVanilla 26M` still wins held-out perplexity (`3.87 / 3.69` vs. `4.42 / 4.25`):**
-   - None of the 4 PHOTON allocations matched Vanilla's perplexity at matched compute on TinyStories 4K, nor beat Vanilla's `6.57 min` wall-clock to reach `3.87` PPL.
-   - However, **`PHOTON A1-181M` (`4.25` cont PPL)** and **`L=2 Pred-271M` (`4.32` cont PPL)** close much of the `100M`-token gap (`4.80` / `5.31` → **`4.25` / `4.32`**), cut greedy 4-gram repetition in half vs. Vanilla (**`2.38%` / `3.44%`** vs. `7.01%`), and retain **`8.57×` / `13.6×` smaller persistent KV cache state** (`1.707` / `1.077` vs. `14.625 MiB/sample`).
+1. **At equal FLOPs (`1.63e+16`), `NanoVanilla 26M` still wins held-out perplexity (`3.87 / 3.69` vs. `4.42 / 4.25`), while MFU vs. amortization explains wall-clock:**
+   - None of the 4 PHOTON allocations matched Vanilla's perplexity at matched compute on TinyStories 4K, nor beat Vanilla's `6.57 min` wall-clock (`A1-181M` took `1.61×` longer at `10.56 min` and `L=2 Pred-271M` took `2.13×` longer at `13.97 min` because processing `1.8×–2.7×` more tokens through smaller local ops runs at lower GPU MFU).
+   - Where PHOTON pays that back is **serving economics & anti-repetition**: **`PHOTON A1-181M` (`4.25` cont PPL)** delivers `52.2K tok/s` (**`1.80×` Vanilla**) with `8.57×` smaller KV cache (`1.707 MiB`). Moreover, a **PPL-matched `NanoVanilla @ 50M` control** (`4.55 / 4.35` PPL) suffers **`28.04%` greedy `rep4`** on the 4 story prompts (`19.97%` across 20 prompts in [Experiment 07](07_p0_entropy_and_phase_diagnostics.md)) vs. `A1-181M`'s **`2.38%`** (`10.05%` across 20) and `L=2 Pred-271M`'s **`3.44%`** (`6.93%` across 20)—confirming PHOTON's anti-repetition advantage is genuine architectural scaffolding, not a perplexity/entropy artifact.
 
-2. **More training tokens beat coarse-heavy model inflation at `1.63e+16` FLOPs (`181M`/`271M` vs. `72M`/`280M`):**
-   - At fixed `100M` tokens, increasing `A1` coarse capacity (`25M → 72M`, `D_1 = 384 → 768`, `enc = 6 → 8`) **did** improve `A1` from `4.98 / 4.80` down to **`4.69 / 4.51`**, and flipped the chunk-boundary gap negative (`slot_0 = 4.47` vs. `non_slot0 = 4.53`, gap `-0.0125` nats!).
+2. **Superposition bottleneck isolated (`Large-A1 72M` flips `slot_0` negative to `-0.0125`):**
+   - Increasing `A1` coarse capacity (`25M → 72M`, `D_1 = 384 → 768`, `enc = 6 → 8`) at fixed `100M` tokens improved `A1` from `4.98 / 4.80` to **`4.69 / 4.51`**, and flipped the chunk-boundary penalty negative (`slot_0 = 4.47` vs. `non_slot0 = 4.53`, **`-0.0125` nats**—even cleaner than Vanilla's `-0.0072`). Doubling coarse width eliminated the average `slot_0` handoff bottleneck, pointing directly to finite chunk-vector capacity rather than fixed-stride boundaries being intrinsically broken.
    - Yet spending the same `1.63e+16` FLOPs on **`180.8M` tokens of `25M A1` (`4.42 / 4.25`)** beat `72M Large-A1` (`4.69 / 4.51`), while keeping KV state `2.65×` smaller (`1.707` vs. `4.520 MiB/sample`) and decode `1.17×` faster (`52.2K` vs. `44.7K tok/s`).
 
-3. **Corrected `L=2` (`predictive_parent`) scales cleanly with tokens, NOT with extreme `280M` parameter inflation at `100M` tokens:**
-   - With corrected alignment, **`L=2 Pred-271M` reached `4.49 / 4.32` PPL (`slot_0` gap `+0.0074` nats!)**, almost matching `A1-181M` (`4.42 / 4.25`) and improving `1.0` full PPL over `100M` `A_pred` (`5.49 → 4.49`). Compare that against old broken-alignment `photon_a_272m` (`11.33` PPL in [Experiment 01](01_pareto_ablation.md))!
-   - By contrast, **`Large-L2 280M`** at `100M` tokens collapsed back to **`6.21 / 6.03` PPL**. Two concrete mechanisms explain why:
-     - **Coarse-token starvation (Chinchilla mismatch at 16:1):** `100M` input tokens yield only **`6.25M` level-2 vectors** — just `0.022` meta-tokens per parameter for `280M` weights (`F^(2)` + `D^(1)` at `D_2 = 1536` never converges within `6.25M` vectors!).
-     - **Width-384 decoder bottleneck & HBM cost:** Every level-2 representation must squeeze back through `D^(1) = 384` into `D^(0) = 384`, while storing `280M` weights inflates HBM (`1.18 GiB`) and KV state (`3.40 MiB/sample` — `2×` larger than `25M A1`).
+3. **The "Hierarchical Chinchilla" constraint (`Large-L2 280M` vs. `L=2 Pred-271M`):**
+   - **Temporal sparsity reduces FLOPs per token, NOT data needed per parameter:** A `16:1` clock reduction means Level-2 weights see `16×` fewer vectors per raw token. At `100M` tokens, **`Large-L2 280M`** received only `6.25M` level-2 vectors (`0.022` L2 vectors/param), starving `D_2 = 1536` (`6.21 / 6.03` PPL) while inflating HBM (`1.18 GiB`) and KV state (`3.40 MiB/sample`) and bottlenecking through `D^(1) = 384`.
+   - At fixed FLOPs on `100M`-scale budgets, feeding a lean model more tokens (**`L=2 Pred-271M`, `4.49 / 4.32` PPL**) crushes inflating coarse parameters (`6.21`).
 
-4. **Within `L=2` vs. `L=1` at equal compute (`4.42` vs. `4.49`):**
-   - `L=2` (`predictive_parent`) reaches essentially the same `HierGen` quality as `L=1 A1` (`4.32` vs. `4.25` cont PPL) with **`1.58×` less KV state** (`1.077` vs. `1.707 MiB`), **`4.5×`–`16×` compression potential at long context**, and **`366K → 446K tok/s` faster training** — but at `256+512`, closed-loop `HierGen` decode runs at half `A1`'s speed (`26.9K` vs. `52.2K tok/s`) because every 16 tokens still step through `D^(1)` + `F^(1)` + `F^(2)`.
+4. **Strongest positive result in the archive — `L=2 Pred-271M` (`4.49 / 4.32`) vs. `A1-181M` (`4.42 / 4.25`):**
+   - Fixing `predictive_parent` alignment (`11.33 → 4.49` at `~270M` tokens) turned Level 2 from a failure into a **nearly lossless (`+0.07` PPL) extra `4×` compression step** (`C=(4,4)` vs. `C=(4,)`), with **`+0.0074` nats `slot_0` gap** and **`1.077 MiB`** (`HierGen`) / **`0.233 MiB`** (`RecGen`) KV state (`26.9K tok/s` closed-loop `HierGen`, `561.1K tok/s` open-loop `RecGen`).
 
 ---
 

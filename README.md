@@ -7,6 +7,8 @@
 **An unofficial, completely 100% vibe-coded JAX implementation of Fujitsu's PHOTON architecture, with GPU/TPU execution, training, model conversion, and experimental architectural variants.**
 
 > This entire repository is 100% vibe-coded with AI coding agents as a personal research playground, provided as-is with no warranties or responsibility of any kind. The goal is to explore what makes PHOTON interesting rather than faithfully reproduce Fujitsu's production implementation. Expect bugs, experimental code, and changing conclusions.
+>
+> **Notice:** This repository is an independent experimental implementation based on publicly available research. It is not affiliated with or endorsed by Fujitsu. The software license applies only to rights held by the repository's contributors. No license to any third-party patents is granted. The patent status of the underlying architecture has not been independently established.
 
 Native JAX/XLA/Pallas implementation of Fujitsu's **PHOTON** (*Parallel Hierarchical Operation for TOp-down Networks*, [arXiv:2512.20687](https://arxiv.org/abs/2512.20687)), featuring a runnable trained **`PHOTON A1`** workflow, one-GPU training and **`NanoVanilla -> PHOTON A1-13L`** adaptation recipes, an interactive Google Colab TPU playground, and controlled `L=2` studies (`predictive_parent`, closed-loop `HierGen`, deployment-path `C+`, and token feedback).
 
@@ -51,8 +53,9 @@ For the v0.1 release, **`PHOTON A1` (`L=1, C=(4,)`)** is the supported trained m
 | **`A1-13L` Converted** (`20M` adapt + KD) | `L=1, C=(4,), enc=6, dec=7` (`100%` Vanilla weights) | 27.05M | 5.68 / 5.49 (`9.11` rnd) | **48,763 tok/s (`1.65×`)** | **1.710 MiB (`8.55×` smaller)** | **2.12%** |
 | **`C+ @ 10M` / `fb_block_token`** | `L=2, C=(4,4)` (open-loop `RecGen` / 16-tok feedback) | 25.97M | `39.79` / `14.28` | `548.3K` / `397.7K` tok/s | `0.233` / `0.236` MiB | 74.1% / 21.8% |
 
-- **Standing on Shoulders — Experiment Library (`01..06`):** Read [**`docs/EXPERIMENTS_INDEX.md`**](docs/EXPERIMENTS_INDEX.md) for all 6 controlled studies (both successes and dead ends so others don't repeat them), including [06_compute_matched_tournament.md](docs/experiments/06_compute_matched_tournament.md).
+- **Standing on Shoulders — Experiment Library (`01..08`):** Read [**`docs/EXPERIMENTS_INDEX.md`**](docs/EXPERIMENTS_INDEX.md) for all 8 controlled studies (both successes and dead ends so others don't repeat them), including [06_compute_matched_tournament.md](docs/experiments/06_compute_matched_tournament.md), [07_p0_entropy_and_phase_diagnostics.md](docs/experiments/07_p0_entropy_and_phase_diagnostics.md), and [08_japanese_bpe_vs_utf8_bpc.md](docs/experiments/08_japanese_bpe_vs_utf8_bpc.md).
 - **Compute-matched & adaptation takeaways:** At equal `1.63e+16` FLOPs, spending FLOPs on **more tokens** (`181M A1 -> 4.25` cont PPL; `270M L=2 predictive_parent -> 4.32` cont PPL, `slot_0 gap +0.0074` nats) outperformed coarse-heavy inflation (`72M Large-A1 -> 4.51`; `280M Large-L2 -> 6.03` due to `6.25M` meta-token starvation), while `NanoVanilla` (`3.69`) still leads held-out perplexity. Separately, reusing 100% of `NanoVanilla`'s weights (`conv_b_distill`, `20M` tokens) cut continuation PPL from **`9.11`** (random init + KD) to **`5.49`**.
+- **P0 + P1 Japanese BPC highlights:** At matched reference entropy (`H = 1.51–1.53`), `L=2 Pred-271M` repeats `2.88×` less than `NanoVanilla @ 50M` (`6.93%` vs. `19.97%` across 20 prompts) even with lower free-running late entropy (`1.207` vs. `1.243`), while fixed-stride `C=4` chunking creates `0.50–0.71 nats` per-token phase swings (`22–25×` Vanilla). On modern Aozora Bunko Japanese at `~8.14e+15` FLOPs, `BPE-4K` beats raw `UTF-8` bytes across every architecture (`4.133–4.248` vs. `4.638–4.768` held-out BPC), `ja_bpe4k_l2_pred` (`4.239` BPC) beats `ja_bpe4k_a1` (`4.248` BPC), `ja_bpe4k_a1` delivers **`71,797 chars/s` (`1.67×` Vanilla)** at **`637.8 chars/MiB KV` (`8.56×` Vanilla)**, and `66.31%` of `C=4` UTF-8 boundaries split multi-byte characters (`+0.040–0.042` nats split penalty vs. `+0.014–0.015` aligned).
 
 ## One-GPU Training & Adaptation Recipes
 
@@ -91,14 +94,14 @@ A `768`-token GPU run does not exercise the long-context KV-cache bottleneck. Ro
 
 ## Project Structure
 
-- `docs/EXPERIMENTS_INDEX.md`: "Standing on Shoulders" index of all 6 controlled studies (`docs/experiments/01..06`)
+- `docs/EXPERIMENTS_INDEX.md`: "Standing on Shoulders" index of all 8 controlled studies (`docs/experiments/01..08`)
 - `docs/TRAINING_AND_ADAPTING_PHOTON.md`: Master write-up, adaptation results, and `L=2` failure analyses
 - `BENCHMARK_TPU_V5E.md`: Complete Round 1 `1x TPU v5e-1` inference benchmark report (`paper600m` & `tpu600m`)
 - `demo/generate_story.py`: Side-by-side interactive story generator & speed/KV comparison CLI
 - `scripts/export_release.py`: Compact `bfloat16_u16` inference bundle exporter (`.tar.gz` + SHA256 `manifest.json`)
 - `src/photon_tpu/`: Pure-JAX/Pallas PHOTON & Vanilla implementation (`config.py`, `nn.py`, `model.py`, `cache.py`, `generate.py`, `vanilla.py`, `weights.py`, `sharding.py`, `pricing.py`)
-- `training/`: 4K BPE TinyStories pipeline (`data.py`), AdamW with `trainable_mask` (`optim.py`), full & compact BF16 checkpointing (`checkpoint.py`), pretrainer (`train.py`), `L=2` continuation/feedback runner (`continue_study.py`), and `NanoVanilla -> A1-13L` converter (`convert_vanilla.py`)
-- `evaluation/`: Perplexity & `p % 4`/`p % 16` diagnostics (`perplexity.py`), repetition/throughput evaluation (`recgen_quality.py`), conversion evaluation (`eval_conversion_study.py`), and tournament evaluation (`eval_tournament.py`)
+- `training/`: 4K BPE TinyStories (`data.py`) & Aozora Bunko Japanese BPE-4K/UTF-8 (`data_ja.py`) pipelines, AdamW with `trainable_mask` (`optim.py`), full & compact BF16 checkpointing (`checkpoint.py`), pretrainer (`train.py`), `L=2` continuation/feedback runner (`continue_study.py`), and `NanoVanilla -> A1-13L` converter (`convert_vanilla.py`)
+- `evaluation/`: Perplexity & `p % 4`/`p % 16` diagnostics (`perplexity.py`), repetition/throughput evaluation (`recgen_quality.py`), conversion evaluation (`eval_conversion_study.py`), tournament evaluation (`eval_tournament.py`), P0 entropy/phase diagnostics (`eval_p0_diagnostics.py`), and P1 cross-tokenizer Japanese BPC evaluation (`eval_japanese_study.py`)
 - `notebooks/photon_tpu_playground.ipynb`: Interactive Colab TPU playground using trained `A1` & `NanoVanilla` weights
 - `notebooks/train_nanophoton.ipynb`: Controlled NanoPHOTON training notebook in Colab
 - `notebooks/photon_tpu_benchmark.ipynb`: TPU `v5e-1` random-weight scaling benchmark notebook

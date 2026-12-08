@@ -85,10 +85,14 @@ def init_block(
     intermediate_size: int | None = None,
     std: float = 0.02,
     dtype: jnp.dtype = jnp.bfloat16,
+    num_kv_heads: int | None = None,
 ) -> BlockParams:
     k_qkv, k_out, k_m1, k_m2, k_m3 = jax.random.split(key, 5)
+    kv_heads = num_heads if num_kv_heads is None else num_kv_heads
+    head_dim = dim // num_heads
+    qkv_out = (num_heads + 2 * kv_heads) * head_dim
     attn = AttentionParams(
-        qkv=init_linear(k_qkv, dim, 3 * dim, bias=False, std=std, dtype=dtype),
+        qkv=init_linear(k_qkv, dim, qkv_out, bias=False, std=std, dtype=dtype),
         out_proj=init_linear(k_out, dim, dim, bias=False, std=std, dtype=dtype),
     )
     if block_type == "llama":
@@ -371,6 +375,8 @@ def _cudnn_causal_attention(
     q: jax.Array,
     k: jax.Array,
     v: jax.Array,
+    *,
+    window_size: int | None = None,
 ) -> jax.Array:
     """CUDA cuDNN FlashAttention wrapper for BNTD [B, H, S, D] causal prefill."""
     hd = q.shape[-1]
@@ -389,6 +395,7 @@ def _cudnn_causal_attention(
         vt,
         scale=1.0 / math.sqrt(hd),
         is_causal=True,
+        local_window_size=(window_size - 1, 0) if window_size is not None else None,
         implementation="cudnn",
     )
     if pad_hd:
@@ -407,15 +414,24 @@ def causal_attention(
     prefill: bool = False,
     attn_backend: str = "auto",
     window_size: int | None = None,
+    num_kv_heads: int | None = None,
 ) -> jax.Array | tuple[jax.Array, tuple[jax.Array, jax.Array]]:
-    """Causal multi-head self-attention with BNTD [B, H, max_len, D] static KV cache."""
+    """Causal multi-head self-attention with BNTD [B, H_kv, max_len, D] static KV cache."""
     B, S, D = x.shape
     head_dim = D // num_heads
+    if num_kv_heads is None:
+        kv_dim = (params.qkv.weight.shape[1] - D) // 2
+        kv_heads = kv_dim // head_dim
+    else:
+        kv_heads = num_kv_heads
+        kv_dim = kv_heads * head_dim
     qkv = linear(params.qkv, x)
-    q, k, v = jnp.split(qkv, 3, axis=-1)
+    q = qkv[..., :D]
+    k = qkv[..., D : D + kv_dim]
+    v = qkv[..., D + kv_dim :]
     q = jnp.transpose(q.reshape(B, S, num_heads, head_dim), (0, 2, 1, 3))
-    k = jnp.transpose(k.reshape(B, S, num_heads, head_dim), (0, 2, 1, 3))
-    v = jnp.transpose(v.reshape(B, S, num_heads, head_dim), (0, 2, 1, 3))
+    k = jnp.transpose(k.reshape(B, S, kv_heads, head_dim), (0, 2, 1, 3))
+    v = jnp.transpose(v.reshape(B, S, kv_heads, head_dim), (0, 2, 1, 3))
 
     pos_offset = 0 if (kv_cache is None or prefill) else cache_pos
     if rope_theta is not None:
@@ -423,19 +439,28 @@ def causal_attention(
         q = apply_rope(q, cos, sin)
         k = apply_rope(k, cos, sin)
 
+    def _expand_kv(arr: jax.Array) -> jax.Array:
+        if kv_heads == num_heads:
+            return arr
+        return jnp.repeat(arr, num_heads // kv_heads, axis=1)
+
     def _run_prefill_attn() -> jax.Array:
-        if window_size is not None:
-            if S >= 1024:
-                return _chunked_xla_causal_attention(q, k, v, window_size=window_size)
-            return _xla_causal_attention(q, k, v, is_causal=True, window_size=window_size)
+        k_att = _expand_kv(k)
+        v_att = _expand_kv(v)
         resolved = _resolve_attn_backend(attn_backend, S, x.dtype)
+        if window_size is not None:
+            if resolved == "cudnn":
+                return _cudnn_causal_attention(q, k_att, v_att, window_size=window_size)
+            if S >= 2048:
+                return _chunked_xla_causal_attention(q, k_att, v_att, window_size=window_size)
+            return _xla_causal_attention(q, k_att, v_att, is_causal=True, window_size=window_size)
         if resolved == "pallas":
-            return _pallas_causal_attention(q, k, v)
+            return _pallas_causal_attention(q, k_att, v_att)
         if resolved == "cudnn":
-            return _cudnn_causal_attention(q, k, v)
+            return _cudnn_causal_attention(q, k_att, v_att)
         if resolved == "chunked_xla":
-            return _chunked_xla_causal_attention(q, k, v)
-        return _xla_causal_attention(q, k, v, is_causal=True)
+            return _chunked_xla_causal_attention(q, k_att, v_att)
+        return _xla_causal_attention(q, k_att, v_att, is_causal=True)
 
     if kv_cache is None:
         attn_out = _run_prefill_attn()
@@ -450,15 +475,17 @@ def causal_attention(
         attn_out = jnp.transpose(attn_out, (0, 2, 1, 3)).reshape(B, S, D)
         return linear(params.out_proj, attn_out), (new_k_buf, new_v_buf)
 
-    # Incremental update into static BNTD [B, H, max_len, head_dim] buffers.
+    # Incremental update into static BNTD [B, H_kv, max_len, head_dim] buffers.
     new_k_buf = jax.lax.dynamic_update_slice(k_buf, k, (0, 0, cache_pos, 0))
     new_v_buf = jax.lax.dynamic_update_slice(v_buf, v, (0, 0, cache_pos, 0))
+    k_att = _expand_kv(new_k_buf)
+    v_att = _expand_kv(new_v_buf)
     max_len = k_buf.shape[2]
     scale = 1.0 / math.sqrt(head_dim)
     scores = jnp.einsum(
         "bhsd,bhtd->bhst",
         q.astype(jnp.float32),
-        new_k_buf.astype(jnp.float32),
+        k_att.astype(jnp.float32),
     ) * scale
     kv_idx = jnp.arange(max_len, dtype=jnp.int32)[None, :]
     q_idx = jnp.asarray(cache_pos, dtype=jnp.int32) + jnp.arange(S, dtype=jnp.int32)[:, None]
@@ -467,7 +494,7 @@ def causal_attention(
         mask = mask & (kv_idx > (q_idx - window_size))
     scores = jnp.where(mask[None, None, :, :], scores, -1e30)
     weights = jax.nn.softmax(scores, axis=-1).astype(x.dtype)
-    attn_out = jnp.einsum("bhst,bhtd->bhsd", weights, new_v_buf)
+    attn_out = jnp.einsum("bhst,bhtd->bhsd", weights, v_att)
     attn_out = jnp.transpose(attn_out, (0, 2, 1, 3)).reshape(B, S, D)
     return linear(params.out_proj, attn_out), (new_k_buf, new_v_buf)
 
@@ -491,6 +518,7 @@ def causal_block(
     prefill: bool = False,
     attn_backend: str = "auto",
     window_size: int | None = None,
+    num_kv_heads: int | None = None,
 ) -> jax.Array | tuple[jax.Array, tuple[jax.Array, jax.Array]]:
     normed1 = apply_norm(params.ln1, x)
     if kv_cache is None:
@@ -501,6 +529,7 @@ def causal_block(
             rope_theta,
             attn_backend=attn_backend,
             window_size=window_size,
+            num_kv_heads=num_kv_heads,
         )
         x = x + attn_out
         x = x + apply_mlp(params.mlp, apply_norm(params.ln2, x))
@@ -516,6 +545,7 @@ def causal_block(
         prefill=prefill,
         attn_backend=attn_backend,
         window_size=window_size,
+        num_kv_heads=num_kv_heads,
     )
     x = x + attn_out
     x = x + apply_mlp(params.mlp, apply_norm(params.ln2, x))

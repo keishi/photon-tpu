@@ -194,6 +194,11 @@ def init_photon_params(
             ).astype(dtype)
 
         blk_keys = jax.random.split(_next_key(), num_layers)
+        kv_heads = (
+            config.num_kv_heads
+            if (config.num_kv_heads is not None and heads % config.num_kv_heads == 0)
+            else None
+        )
         blocks = tuple(
             init_block(
                 bk,
@@ -204,6 +209,7 @@ def init_photon_params(
                 inter_size,
                 std=std,
                 dtype=dtype,
+                num_kv_heads=kv_heads,
             )
             for bk in blk_keys
         )
@@ -314,6 +320,7 @@ def init_photon_params(
                 config.intermediate_size,
                 std=std,
                 dtype=dtype,
+                num_kv_heads=config.num_kv_heads,
             )
             for dk in dec_keys
         )

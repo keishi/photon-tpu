@@ -59,6 +59,7 @@ def init_vanilla_params(
             config.intermediate_size,
             std=std,
             dtype=dtype,
+            num_kv_heads=config.num_kv_heads,
         )
         for _ in range(config.num_layers)
     )
@@ -100,6 +101,7 @@ def vanilla_forward(
             rope_theta,
             attn_backend=attn_backend,
             window_size=config.window_size,
+            num_kv_heads=config.num_kv_heads,
         )
     hidden = apply_norm(params.final_norm, x)
     return _vanilla_lm_head(params, hidden)
@@ -137,6 +139,7 @@ def vanilla_prefill(
             prefill=True,
             attn_backend=attn_backend,
             window_size=config.window_size,
+            num_kv_heads=config.num_kv_heads,
         )
         new_kvs.append(new_kv)
 
@@ -177,6 +180,7 @@ def vanilla_step(
             prefill=False,
             attn_backend="xla",
             window_size=config.window_size,
+            num_kv_heads=config.num_kv_heads,
         )
         new_kvs.append(new_kv)
 

@@ -75,7 +75,12 @@ def allocate_photon_enc_kv(
             dim = config.encoder_hidden_sizes[c + 1]
             heads = config.num_heads
         hd = dim // heads
-        shape = (batch_size, heads, max_len, hd)
+        kv_heads = (
+            config.num_kv_heads
+            if (config.num_kv_heads is not None and heads % config.num_kv_heads == 0)
+            else heads
+        )
+        shape = (batch_size, kv_heads, max_len, hd)
         level_kv = tuple(
             (jnp.zeros(shape, dtype=dtype), jnp.zeros(shape, dtype=dtype))
             for _ in range(config.encoder_layers[c])
@@ -116,7 +121,7 @@ def allocate_photon_dec_kv(
         num_slots = config.decoder_chunk_slots(c)
         dim = config.decoder_hidden_sizes[c]
         hd = dim // config.num_heads
-        shape = (batch_size, config.num_heads, num_slots, hd)
+        shape = (batch_size, config.effective_kv_heads, num_slots, hd)
         level_kv = tuple(
             (jnp.zeros(shape, dtype=dtype), jnp.zeros(shape, dtype=dtype))
             for _ in range(config.decoder_layers[c])
@@ -132,7 +137,8 @@ def allocate_vanilla_kv(
     dtype: jnp.dtype,
 ) -> VanillaKVCache:
     hd = config.hidden_size // config.num_heads
-    shape = (batch_size, config.num_heads, max_total_tokens, hd)
+    kv_heads = config.effective_kv_heads
+    shape = (batch_size, kv_heads, max_total_tokens, hd)
     kv = tuple(
         (jnp.zeros(shape, dtype=dtype), jnp.zeros(shape, dtype=dtype))
         for _ in range(config.num_layers)

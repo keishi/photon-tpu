@@ -30,7 +30,7 @@ from photon_tpu import (
 
 from .checkpoint import find_latest_checkpoint, load_checkpoint, save_checkpoint
 from .data import PrefetchBatchIterator, TokenDataset
-from .optim import adamw_update, cosine_warmup_lr, init_adamw
+from .optim import adamw_update, cosine_warmup_lr, init_adamw, wsd_lr
 
 VARIANTS = ("vanilla", "photon_a", "photon_b", "photon_c")
 
@@ -214,6 +214,62 @@ def build_model_config(
                 l1_stream_intermediate_size=1024,
                 l1_mid_prefix_length=1,
             )
+        if norm_scale == "nanoa1std":
+            return PhotonConfig(
+                vocab_size=vs,
+                num_levels=1,
+                chunk_sizes=(4,),
+                encoder_hidden_sizes=(96, 384),
+                decoder_hidden_sizes=(384, 384),
+                encoder_layers=(6,),
+                decoder_layers=(6,),
+                chunker_types=("paper_concat",),
+                converter_prefix_lengths=(2,),
+                converter_alignment=converter_alignment,
+                num_heads=6,
+                intermediate_size=1024,
+                tie_word_embeddings=False,
+                max_position_embeddings=2048,
+            )
+        if norm_scale == "nanoa1stdmatched":
+            return PhotonConfig(
+                vocab_size=vs,
+                num_levels=1,
+                chunk_sizes=(4,),
+                encoder_hidden_sizes=(96, 276),
+                decoder_hidden_sizes=(384, 276),
+                encoder_layers=(6,),
+                decoder_layers=(6,),
+                chunker_types=("paper_concat",),
+                converter_prefix_lengths=(2,),
+                converter_alignment=converter_alignment,
+                num_heads=6,
+                mlp_ratio=4.0,
+                intermediate_size=None,
+                tie_word_embeddings=False,
+                max_position_embeddings=2048,
+            )
+        if norm_scale == "nanoa1dualsamefull":
+            return PhotonConfig(
+                vocab_size=vs,
+                num_levels=1,
+                chunk_sizes=(4,),
+                encoder_hidden_sizes=(96, 768),
+                decoder_hidden_sizes=(384, 768),
+                encoder_layers=(6,),
+                decoder_layers=(6,),
+                chunker_types=("paper_concat",),
+                converter_prefix_lengths=(2,),
+                converter_alignment=converter_alignment,
+                num_heads=6,
+                intermediate_size=1024,
+                tie_word_embeddings=False,
+                max_position_embeddings=2048,
+                l1_mode="dual_same_phase",
+                l1_stream_dim=384,
+                l1_stream_heads=6,
+                l1_stream_intermediate_size=1024,
+            )
         if norm_scale == "nanoa1overlap2c":
             return PhotonConfig(
                 vocab_size=vs,
@@ -237,7 +293,14 @@ def build_model_config(
     raise ValueError(f"unknown variant {variant!r}; choose from {VARIANTS}")
 
 
-def _block_flops(dim: int, block_type: str, mlp_ratio: float, intermediate_size: int | None, avg_attn_span: float) -> float:
+def _block_flops(
+    dim: int,
+    block_type: str,
+    mlp_ratio: float,
+    intermediate_size: int | None,
+    avg_attn_span: float,
+    kv_ratio: float = 1.0,
+) -> float:
     if block_type == "llama":
         ffn_hidden = (
             intermediate_size
@@ -252,7 +315,8 @@ def _block_flops(dim: int, block_type: str, mlp_ratio: float, intermediate_size:
             else int(dim * mlp_ratio)
         )
         ffn_mult = 2
-    gemm = 2.0 * (4.0 * dim * dim + ffn_mult * dim * ffn_hidden)
+    attn_proj_mult = 2.0 + 2.0 * kv_ratio
+    gemm = 2.0 * (attn_proj_mult * dim * dim + ffn_mult * dim * ffn_hidden)
     attn = 4.0 * dim * avg_attn_span
     return gemm + attn
 
@@ -265,17 +329,20 @@ def estimate_train_flops_per_token(
     """Analytical forward+backward (3x forward) training FLOPs per token."""
     if variant == "vanilla":
         assert isinstance(cfg, VanillaConfig)
+        kv_ratio = float(cfg.effective_kv_heads) / float(cfg.num_heads)
         blk = _block_flops(
             cfg.hidden_size,
             cfg.block_type,
             cfg.mlp_ratio,
             cfg.intermediate_size,
             0.5 * seq_len,
+            kv_ratio=kv_ratio,
         )
         fwd = cfg.num_layers * blk + 2.0 * cfg.hidden_size * cfg.vocab_size
         return 3.0 * fwd
 
     assert isinstance(cfg, PhotonConfig)
+    kv_ratio = float(cfg.effective_kv_heads) / float(cfg.num_heads)
     L = cfg.num_levels
     fwd = 2.0 * cfg.decoder_hidden_sizes[0] * cfg.vocab_size  # LM head
 
@@ -303,7 +370,8 @@ def estimate_train_flops_per_token(
                 if ctype == "attn_pool":
                     chunk_proj += 4.0 * d_in * d_in * cfg.chunk_sizes[l]
             blk = _block_flops(
-                d_l, cfg.block_type, cfg.mlp_ratio, cfg.intermediate_size, 0.5 * len_l
+                d_l, cfg.block_type, cfg.mlp_ratio, cfg.intermediate_size, 0.5 * len_l,
+                kv_ratio=kv_ratio,
             )
             fl = (cfg.encoder_layers[l] * blk + chunk_proj) / scale
         enc_level_flops.append(fl)
@@ -320,7 +388,8 @@ def estimate_train_flops_per_token(
         slot_mult = (base_slots + extra_mid) / base_slots if extra_mid else 1.0
         span = cfg.converter_prefix_lengths[l] + extra_mid + 0.5 * cfg.chunk_sizes[l]
         blk = _block_flops(
-            d_l, cfg.block_type, cfg.mlp_ratio, cfg.intermediate_size, span
+            d_l, cfg.block_type, cfg.mlp_ratio, cfg.intermediate_size, span,
+            kv_ratio=kv_ratio,
         )
         conv = (
             2.0
@@ -373,6 +442,8 @@ def train_model(
     min_lr: float = 6e-5,
     warmup_steps: int = 200,
     total_steps_for_lr: int | None = None,
+    lr_schedule: str = "cosine",
+    wsd_decay_frac: float = 0.2,
     weight_decay: float = 0.1,
     max_grad_norm: float = 1.0,
     rec_loss_weight: float = 1.0,
@@ -494,13 +565,23 @@ def train_model(
 
     def _single_step_body(p_fp32, o_state, x_mb, y_mb, rng, step_idx):
         next_rng, step_rng = jax.random.split(rng)
-        step_lr = cosine_warmup_lr(
-            step_idx,
-            max_lr=lr,
-            min_lr=min_lr,
-            warmup_steps=warmup_steps,
-            total_steps=lr_total_steps,
-        )
+        if lr_schedule == "wsd":
+            step_lr = wsd_lr(
+                step_idx,
+                max_lr=lr,
+                min_lr=min_lr,
+                warmup_steps=warmup_steps,
+                total_steps=lr_total_steps,
+                decay_frac=wsd_decay_frac,
+            )
+        else:
+            step_lr = cosine_warmup_lr(
+                step_idx,
+                max_lr=lr,
+                min_lr=min_lr,
+                warmup_steps=warmup_steps,
+                total_steps=lr_total_steps,
+            )
         if grad_accum == 1:
             (tot_mean, (ce_mean, rec_mean)), avg_grads = grad_fn(
                 p_fp32, x_mb[0], y_mb[0], step_rng
@@ -869,6 +950,13 @@ def main(argv: list[str] | None = None) -> dict:
             "tiny",
             "nano30m",
             "nano_a1",
+            "nano_a1_std",
+            "nano_a1_std_matched",
+            "nano_a1_dual_same",
+            "nano_a1_dual_same_full",
+            "nano_a1_staggered_iso",
+            "nano_a1_staggered_full",
+            "nano_a1_overlap2c",
             "nano_a2",
             "nano_a3",
             "nano_a1_large",
@@ -897,6 +985,8 @@ def main(argv: list[str] | None = None) -> dict:
     parser.add_argument("--min-lr", type=float, default=6e-5)
     parser.add_argument("--warmup-steps", type=int, default=200)
     parser.add_argument("--total-steps-for-lr", type=int, default=None)
+    parser.add_argument("--lr-schedule", choices=["cosine", "wsd"], default="cosine")
+    parser.add_argument("--wsd-decay-frac", type=float, default=0.2)
     parser.add_argument("--weight-decay", type=float, default=0.1)
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
     parser.add_argument("--rec-loss-weight", type=float, default=1.0)
@@ -938,6 +1028,8 @@ def main(argv: list[str] | None = None) -> dict:
         min_lr=args.min_lr,
         warmup_steps=args.warmup_steps,
         total_steps_for_lr=args.total_steps_for_lr,
+        lr_schedule=args.lr_schedule,
+        wsd_decay_frac=args.wsd_decay_frac,
         weight_decay=args.weight_decay,
         max_grad_norm=args.max_grad_norm,
         rec_loss_weight=args.rec_loss_weight,

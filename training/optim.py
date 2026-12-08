@@ -55,6 +55,33 @@ def cosine_warmup_lr(
     return jnp.where(step_f < warmup_steps, warmup_lr, decay_lr)
 
 
+def wsd_lr(
+    step: int | jax.Array,
+    *,
+    max_lr: float,
+    min_lr: float,
+    warmup_steps: int,
+    total_steps: int,
+    decay_frac: float = 0.2,
+) -> jax.Array:
+    """Warmup-Stable-Decay schedule: linear warmup, stable plateau, linear cooldown."""
+    step_f = jnp.asarray(step, dtype=jnp.float32)
+    warmup_f = float(max(warmup_steps, 1))
+    total_f = float(max(total_steps, warmup_steps + 1))
+    decay_steps = max(1.0, float(decay_frac) * total_f)
+    decay_start = max(warmup_f, total_f - decay_steps)
+
+    warmup_lr = max_lr * ((step_f + 1.0) / warmup_f)
+    cooldown_progress = jnp.clip(
+        (step_f - decay_start) / max(total_f - decay_start, 1.0), 0.0, 1.0
+    )
+    cooldown_lr = max_lr - (max_lr - min_lr) * cooldown_progress
+    stable_or_decay = jnp.where(step_f >= decay_start, cooldown_lr, jnp.asarray(max_lr, dtype=jnp.float32))
+    if warmup_steps <= 0:
+        return stable_or_decay
+    return jnp.where(step_f < warmup_steps, warmup_lr, stable_or_decay)
+
+
 def global_grad_norm(grads: Any) -> jax.Array:
     """Compute global L2 norm across all gradient leaves in float32."""
     sq_norms = [

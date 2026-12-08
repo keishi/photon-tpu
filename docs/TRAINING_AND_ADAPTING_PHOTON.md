@@ -91,11 +91,11 @@ JAX_PLATFORMS=cuda JAX_SKIP_CUDA_CONSTRAINTS_CHECK=1 \
 
 ---
 
-## 4. Documented Research Variants (`L=2` Failure Analysis & Fixes)
+## 4. Documented Research Variants (`L=2` Alignment, RecGen & Feedback Analyses)
 
 All `L=2, C=(4,4)` experiments (`25.97M` params, `16:1` compression) are preserved as documented research variants:
 
-1. **Double-shift alignment bug (`previous_parent` vs. `predictive_parent`, [training/train.py](../training/train.py)):**
+1. **Double-shift alignment (`previous_parent` vs. `predictive_parent`, [training/train.py](../training/train.py)):**
    - Original `L=2` shifted `recons[1]` twice (`converter[0]` fed chunk `k-1` to predict chunk `k`), starving chunk boundaries of their immediate context. Every boundary slot (`p % 16 in {0, 4, 8, 12}`) spiked to **`4.35–4.40` nats (`78.7` PPL mean)**.
    - Switching to single-shift `converter_alignment="predictive_parent"` eliminated the cliff (**`78.67 -> 5.52` PPL at `slot_0`**, `+0.042` nats gap) and improved standard Val PPL from **`14.15 -> 5.49` (`5.31` cont)** at identical FLOPs.
 2. **Closed-loop `HierGen` vs. open-loop `RecGen` vs. `A+/B+/C+` ([training/continue_study.py](../training/continue_study.py)):**

@@ -37,6 +37,7 @@ class PhotonConfig:
     block_type: str = "llama"
     rope_theta: float = 10000.0
     num_heads: int = 8
+    num_kv_heads: int | None = None
     mlp_ratio: float = 4.0
     intermediate_size: int | None = None
     dropout: float = 0.0
@@ -48,6 +49,10 @@ class PhotonConfig:
     l1_stream_heads: int | None = None
     l1_stream_intermediate_size: int | None = None
     l1_mid_prefix_length: int = 1
+
+    @property
+    def effective_kv_heads(self) -> int:
+        return self.num_heads if self.num_kv_heads is None else self.num_kv_heads
 
     def __post_init__(self) -> None:
         L = self.num_levels
@@ -173,6 +178,15 @@ class PhotonConfig:
             if d % heads != 0:
                 raise ValueError(
                     f"hidden size {d} is not divisible by num_heads={heads}"
+                )
+        if self.num_kv_heads is not None:
+            if not (1 <= self.num_kv_heads <= self.num_heads):
+                raise ValueError(
+                    f"num_kv_heads={self.num_kv_heads} must be in [1, {self.num_heads}]"
+                )
+            if self.num_heads % self.num_kv_heads != 0:
+                raise ValueError(
+                    f"num_heads={self.num_heads} must be divisible by num_kv_heads={self.num_kv_heads}"
                 )
         if self.block_type not in BLOCK_TYPES:
             raise ValueError(f"unknown block_type: {self.block_type}")
@@ -373,12 +387,26 @@ class VanillaConfig:
     initializer_range: float = 0.02
     tie_word_embeddings: bool = True
     window_size: int | None = None
+    num_kv_heads: int | None = None
+
+    @property
+    def effective_kv_heads(self) -> int:
+        return self.num_heads if self.num_kv_heads is None else self.num_kv_heads
 
     def __post_init__(self) -> None:
         if self.hidden_size % self.num_heads != 0:
             raise ValueError(
                 f"hidden_size={self.hidden_size} not divisible by num_heads={self.num_heads}"
             )
+        if self.num_kv_heads is not None:
+            if not (1 <= self.num_kv_heads <= self.num_heads):
+                raise ValueError(
+                    f"num_kv_heads={self.num_kv_heads} must be in [1, {self.num_heads}]"
+                )
+            if self.num_heads % self.num_kv_heads != 0:
+                raise ValueError(
+                    f"num_heads={self.num_heads} must be divisible by num_kv_heads={self.num_kv_heads}"
+                )
         if self.block_type not in BLOCK_TYPES:
             raise ValueError(f"unknown block_type: {self.block_type}")
         if self.block_type == "llama" and (self.hidden_size // self.num_heads) % 2 != 0:
